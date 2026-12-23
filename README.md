@@ -8,6 +8,13 @@
 
 Unify scattered sessions from **Claude Code**, **Codex**, **Cursor**, **Antigravity**, **Pi**, and **xzcode** into clean, high-signal, sanitized JSONL files—synced conflict-free through your own private Git repository—so any capable agent only needs a file path to inherit full cross-tool, cross-machine context.
 
+<p align="center">
+  <img src="./docs/assets/preview-light.png" alt="xzctx Web Viewer — Atelier Paper (Light)" width="100%" />
+</p>
+<p align="center">
+  <em>Local Web Workbench (<code>xzctx web</code>) — Light theme ("Atelier Paper"): starred pinning, grouped tool timelines, error highlighting, subagent cards, and session inspector.</em>
+</p>
+
 ---
 
 ## Why `xzctx`?
@@ -110,6 +117,13 @@ xzctx sync [--no-push]                     # Commit, pull, auto-merge JSONL conf
 ---
 
 ## Local Web Workbench (`xzctx web`)
+
+<p align="center">
+  <img src="./docs/assets/preview-dark.png" alt="xzctx Web Viewer — Obsidian Studio (Dark) with Subagent Slide-Over Drawer" width="100%" />
+</p>
+<p align="center">
+  <em>Dark theme ("Obsidian Studio") with the Subagent Slide-Over Drawer open — inspect spawned agent runs alongside the parent conversation without losing scroll position.</em>
+</p>
 
 - **3-Zone Editorial Layout**: Collapsible left session navigator, comfortable centered conversation stream, and right contextual drawer (Inspector / Subagent Slide-Over).
 - **Atelier Paper (Light) & Obsidian Studio (Dark)**: Dual-theme palette with syntax-highlighted Markdown code blocks and copy buttons.

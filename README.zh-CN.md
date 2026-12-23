@@ -8,6 +8,13 @@
 
 将分散在 **Claude Code**、**Codex**、**Cursor**、**Antigravity**、**Pi**、**xzcode** 以及多台设备上的会话记录，统一抽取并净化为**高信噪比的标准 JSONL**，通过你自己的私有 Git 仓库无冲突同步——让任意强模型只需一个文件路径，就能直接继承完整的跨工具、跨设备上下文。
 
+<p align="center">
+  <img src="./docs/assets/preview-light.png" alt="xzctx Web 看板 — 浅色主题（Atelier Paper）" width="100%" />
+</p>
+<p align="center">
+  <em>本地 Web 看板（<code>xzctx web</code>）浅色主题（Atelier Paper）：星标置顶、按轮次排序、工具调用折叠聚类、报错高亮、一键复制路径与右侧检查器。</em>
+</p>
+
 ---
 
 ## 为什么做 `xzctx`？
@@ -110,6 +117,13 @@ xzctx sync [--no-push]                     # 提交、拉取、自动合并 JSON
 ---
 
 ## 本地 Web 看板亮点（`xzctx web`）
+
+<p align="center">
+  <img src="./docs/assets/preview-dark.png" alt="xzctx Web 看板 — 深色主题（Obsidian Studio）与子代理抽屉" width="100%" />
+</p>
+<p align="center">
+  <em>深色主题（Obsidian Studio）与子代理滑出双栏抽屉：点击内联子代理卡片即可在右侧平滑展开完整子代理轨迹，不丢失主会话阅读位置。</em>
+</p>
 
 - **三栏编辑室工作台**：左侧会话导航、中间专注阅读流、右侧上下文抽屉（支持 Inspector 检查器与子代理滑出双栏视图）。
 - **明暗双主题**：暖纸浅色（Atelier Paper）与哑光深炭（Obsidian Studio），支持代码语法高亮与一键复制。
