@@ -1,0 +1,16 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+.env
+.env.*
+coverage/
+tmp/
+
+# Never accidentally commit local vault data into the source repository
+.xzctx/
+.local/
+sessions/
+vault.json
+stars.jsonl
+tombstones.jsonl

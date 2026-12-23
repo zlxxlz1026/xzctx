@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "references": [
+    { "path": "../contract" },
+    { "path": "../adapters" },
+    { "path": "../vault" },
+    { "path": "../web" }
+  ],
+  "include": ["src/**/*.ts"]
+}

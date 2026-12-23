@@ -1,0 +1,1002 @@
+import os from "node:os";
+import path from "node:path";
+import {
+  CONTRACT_VERSION,
+  type CanonicalEvent,
+  type CanonicalSession,
+  type EventType,
+  type RawEventInput,
+  type RawExtractedSession,
+  type RetentionProfile,
+  type SessionMeta,
+  type ToolCategory,
+  type TruncationInfo,
+} from "./schema.js";
+import { computeEventId, computeSessionId } from "./identity.js";
+
+const ALL_EVENT_TYPES: EventType[] = [
+  "user",
+  "thinking",
+  "assistant",
+  "tool_call",
+  "tool_result",
+  "subagent_ref",
+  "checkpoint",
+];
+
+export const BUILTIN_PROFILES: Record<string, RetentionProfile> = {
+  default: {
+    name: "default",
+    include_types: [...ALL_EVENT_TYPES],
+    keep_system_prompt: false,
+    keep_thinking: true,
+    max_thinking_bytes: 16_384,
+    strip_file_body_in_args: true,
+    max_inline_write_body_bytes: 1_536,
+    max_tool_arg_value_bytes: 1_024,
+    max_tool_result_bytes: {
+      ok: 2_048,
+      error: 8_192,
+    },
+    max_high_value_tool_result_bytes: 8_192,
+    max_checkpoint_bytes: 24_576,
+    tool_result_categories_omit: ["read"],
+    only_error_tool_results: false,
+    strip_tool_args: false,
+    skip_empty_sessions: true,
+    redact_secrets: true,
+    strip_local_home_path: true,
+  },
+  slim: {
+    name: "slim",
+    include_types: [
+      "user",
+      "assistant",
+      "tool_call",
+      "tool_result",
+      "subagent_ref",
+      "checkpoint",
+    ],
+    keep_system_prompt: false,
+    keep_thinking: false,
+    max_thinking_bytes: 0,
+    strip_file_body_in_args: true,
+    max_inline_write_body_bytes: 0,
+    max_tool_arg_value_bytes: 256,
+    max_tool_result_bytes: {
+      ok: 0,
+      error: 4_096,
+    },
+    max_high_value_tool_result_bytes: 0,
+    max_checkpoint_bytes: 8_192,
+    tool_result_categories_omit: ["read", "search", "web", "write", "exec", "mcp", "other"],
+    only_error_tool_results: true,
+    strip_tool_args: true,
+    skip_empty_sessions: true,
+    redact_secrets: true,
+    strip_local_home_path: true,
+  },
+  dialogue: {
+    name: "dialogue",
+    include_types: ["user", "assistant", "subagent_ref"],
+    keep_system_prompt: false,
+    keep_thinking: false,
+    max_thinking_bytes: 0,
+    strip_file_body_in_args: true,
+    max_inline_write_body_bytes: 0,
+    max_tool_arg_value_bytes: 0,
+    max_tool_result_bytes: { ok: 0, error: 0 },
+    max_high_value_tool_result_bytes: 0,
+    max_checkpoint_bytes: 0,
+    tool_result_categories_omit: ["read", "write", "exec", "search", "web", "mcp", "subagent", "other"],
+    only_error_tool_results: true,
+    strip_tool_args: true,
+    skip_empty_sessions: true,
+    redact_secrets: true,
+    strip_local_home_path: true,
+  },
+};
+
+export function resolveProfile(
+  name: string | undefined,
+  customProfiles?: Record<string, RetentionProfile>,
+): RetentionProfile {
+  const key = name ?? "default";
+  if (customProfiles && customProfiles[key]) return customProfiles[key]!;
+  if (BUILTIN_PROFILES[key]) return BUILTIN_PROFILES[key]!;
+  throw new Error(`Unknown retention profile: "${key}"`);
+}
+
+// Deterministic high-signal secret patterns
+const SECRET_PATTERNS: Array<{ re: RegExp; replacement: string }> = [
+  {
+    re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    replacement: "[REDACTED_PRIVATE_KEY]",
+  },
+  {
+    re: /\b(sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,})\b/g,
+    replacement: "[REDACTED_API_KEY]",
+  },
+  {
+    re: /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
+    replacement: "[REDACTED_GITHUB_TOKEN]",
+  },
+  {
+    re: /\b(AKIA[0-9A-Z]{16})\b/g,
+    replacement: "[REDACTED_AWS_KEY]",
+  },
+  {
+    re: /\b(AIza[0-9A-Za-z_-]{35})\b/g,
+    replacement: "[REDACTED_GOOGLE_KEY]",
+  },
+  {
+    re: /\b(xox[baprs]-[0-9A-Za-z-]{10,})\b/g,
+    replacement: "[REDACTED_SLACK_TOKEN]",
+  },
+  {
+    re: /(Bearer\s+)(?!\[REDACTED)([A-Za-z0-9._~+/=-]{16,})/gi,
+    replacement: "$1[REDACTED_TOKEN]",
+  },
+  {
+    re: /((?:api\\?[_-]?key|api\\?[_-]?token|secret\\?[_-]?key|client\\?[_-]?secret|access\\?[_-]?token|auth\\?[_-]?token|refresh\\?[_-]?token|private\\?[_-]?token|bearer\\?[_-]?token|github\\?[_-]?token|bot\\?[_-]?token|password)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)(?!\[REDACTED|https?:\/\/|process\.env\.|\$\{?)([^\s"',;{}()[\]\\]{12,})((?:\\?["'])?)/gi,
+    replacement: "$1[REDACTED]$3",
+  },
+  {
+    re: /((?:(?:^|[^A-Za-z0-9_]|\\[nrt])token)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)(?!\[REDACTED|https?:\/\/|process\.env\.|\$\{?)([^\s"',;{}()[\]\\]{16,})((?:\\?["'])?)/gi,
+    replacement: "$1[REDACTED]$3",
+  },
+];
+
+export function redactSecrets(text: string): string {
+  let out = text;
+  for (const { re, replacement } of SECRET_PATTERNS) {
+    out = out.replace(re, replacement);
+  }
+  return out;
+}
+
+export function stripLocalHomePath(text: string, homeDir = os.homedir()): string {
+  if (!homeDir || homeDir === "/") return text;
+  const escaped = homeDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text.replace(new RegExp(escaped, "g"), "~");
+}
+
+export function cleanText(
+  text: string,
+  profile: RetentionProfile,
+  homeDir = os.homedir(),
+): string {
+  let out = text;
+  if (profile.redact_secrets) out = redactSecrets(out);
+  if (profile.strip_local_home_path) out = stripLocalHomePath(out, homeDir);
+  return out;
+}
+
+function sliceUtf8Bytes(text: string, maxBytes: number, fromEnd = false): string {
+  if (maxBytes <= 0) return "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  if (!fromEnd) {
+    let end = maxBytes;
+    // Back up across UTF-8 continuation bytes (10xxxxxx)
+    while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+    return buf.subarray(0, end).toString("utf8");
+  }
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString("utf8");
+}
+
+export function countLines(text: string): number {
+  if (!text) return 0;
+  let lines = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) lines++;
+  }
+  return lines;
+}
+
+export function truncateHeadTail(
+  text: string,
+  maxBytes: number,
+): { text: string; truncated?: TruncationInfo } {
+  const originalBytes = Buffer.byteLength(text, "utf8");
+  if (originalBytes <= maxBytes) return { text };
+
+  const originalLines = countLines(text);
+  if (maxBytes <= 0) {
+    return {
+      text: "",
+      truncated: {
+        original_bytes: originalBytes,
+        original_lines: originalLines,
+        strategy: "omitted",
+      },
+    };
+  }
+
+  const half = Math.floor(maxBytes / 2);
+  const head = sliceUtf8Bytes(text, half, false);
+  const tail = sliceUtf8Bytes(text, maxBytes - half, true);
+  const omittedBytes = Math.max(0, originalBytes - Buffer.byteLength(head, "utf8") - Buffer.byteLength(tail, "utf8"));
+  const combined = `${head}\n... [truncated ${omittedBytes} bytes / ${originalLines} total lines] ...\n${tail}`;
+  return {
+    text: combined,
+    truncated: {
+      original_bytes: originalBytes,
+      original_lines: originalLines,
+      strategy: "head_tail",
+    },
+  };
+}
+
+export function truncateHead(
+  text: string,
+  maxBytes: number,
+): { text: string; truncated?: TruncationInfo } {
+  const originalBytes = Buffer.byteLength(text, "utf8");
+  if (originalBytes <= maxBytes) return { text };
+  const originalLines = countLines(text);
+  const head = sliceUtf8Bytes(text, maxBytes, false);
+  return {
+    text: `${head}\n... [truncated ${originalBytes - Buffer.byteLength(head, "utf8")} bytes]`,
+    truncated: {
+      original_bytes: originalBytes,
+      original_lines: originalLines,
+      strategy: "head",
+    },
+  };
+}
+
+const READ_TOOL_NAMES = new Set([
+  "read",
+  "read_file",
+  "readfile",
+  "view_file",
+  "view_file_outline",
+  "view_code_item",
+  "cat",
+  "open_file",
+  "get_file",
+]);
+
+const WRITE_TOOL_NAMES = new Set([
+  "write",
+  "write_file",
+  "writefile",
+  "write_to_file",
+  "edit",
+  "edit_file",
+  "editfile",
+  "str_replace",
+  "str_replace_editor",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "apply_patch",
+  "notebookedit",
+  "create_file",
+  "delete_file",
+  "patch",
+]);
+
+const EXEC_TOOL_NAMES = new Set([
+  "bash",
+  "exec",
+  "shell",
+  "run_command",
+  "command",
+  "terminal",
+  "exec_command",
+  "run_shell_command",
+  "send_command_input",
+  "write_stdin",
+]);
+
+const HIGH_VALUE_RESULT_TOOL_NAMES = new Set([
+  "exitplanmode",
+  "enterplanmode",
+  "askuserquestion",
+  "ask_user_question",
+  "notify_user",
+  "agent",
+  "task",
+  "spawn_agent",
+  "invoke_subagent",
+  "subagent",
+  "delegate",
+]);
+
+function isHighValueResultTool(category: ToolCategory, toolName?: string): boolean {
+  if (category === "subagent") return true;
+  if (!toolName) return false;
+  const lower = toolName.trim().toLowerCase();
+  const bare = lower.includes(":") ? lower.split(":").pop()! : lower;
+  return HIGH_VALUE_RESULT_TOOL_NAMES.has(bare);
+}
+
+const SEARCH_TOOL_NAMES = new Set([
+  "grep",
+  "glob",
+  "find",
+  "ls",
+  "list_dir",
+  "find_by_name",
+  "grep_search",
+  "ripgrep",
+  "codebase_search",
+  "search_files",
+  "semantic_search",
+]);
+
+const WEB_TOOL_NAMES = new Set([
+  "websearch",
+  "webfetch",
+  "search_web",
+  "read_url_content",
+  "fetch_url",
+  "browser",
+]);
+
+const SUBAGENT_TOOL_NAMES = new Set([
+  "agent",
+  "task",
+  "spawn_agent",
+  "invoke_subagent",
+  "subagent",
+  "delegate",
+]);
+
+export function classifyToolName(name: string): ToolCategory {
+  const lower = name.trim().toLowerCase();
+  const bare = lower.includes(":") ? lower.split(":").pop()! : lower;
+  if (lower.startsWith("mcp__") || lower.startsWith("mcp_")) return "mcp";
+  if (READ_TOOL_NAMES.has(bare)) return "read";
+  if (WRITE_TOOL_NAMES.has(bare)) return "write";
+  if (EXEC_TOOL_NAMES.has(bare)) return "exec";
+  if (SEARCH_TOOL_NAMES.has(bare)) return "search";
+  if (WEB_TOOL_NAMES.has(bare)) return "web";
+  if (SUBAGENT_TOOL_NAMES.has(bare)) return "subagent";
+  if (bare.includes("read") && bare.includes("file")) return "read";
+  if (bare.includes("write") || bare.includes("edit") || bare.includes("patch")) return "write";
+  if (bare.includes("bash") || bare.includes("shell") || bare.includes("command")) return "exec";
+  if (bare.includes("grep") || bare.includes("glob") || bare.includes("search")) return "search";
+  return "other";
+}
+
+function normalizeRelativeFileTarget(
+  rawPath: string,
+  repoRoot?: string,
+  cwdAbs?: string,
+  homeDir = os.homedir(),
+): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return trimmed;
+  const base = repoRoot ?? cwdAbs;
+  if (base && path.isAbsolute(trimmed)) {
+    const rel = path.relative(base, trimmed);
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel.split(path.sep).join("/");
+    }
+  }
+  return stripLocalHomePath(trimmed, homeDir);
+}
+
+const FILE_PATH_ARG_KEYS = [
+  "path",
+  "Path",
+  "file_path",
+  "filePath",
+  "TargetFile",
+  "target_file",
+  "filename",
+  "AbsolutePath",
+  "DirectoryPath",
+];
+
+const COMMAND_ARG_KEYS = [
+  "command",
+  "CommandLine",
+  "cmd",
+  "input",
+  "script",
+];
+
+const QUERY_ARG_KEYS = ["pattern", "query", "Query", "url", "Url"];
+
+export function extractToolTarget(
+  category: ToolCategory,
+  args: Record<string, unknown> | undefined,
+  repoRoot?: string,
+  cwdAbs?: string,
+  homeDir = os.homedir(),
+): { target?: string; touchedFile?: string } {
+  if (!args) return {};
+
+  for (const k of FILE_PATH_ARG_KEYS) {
+    const v = args[k];
+    if (typeof v === "string" && v.trim()) {
+      const normalized = normalizeRelativeFileTarget(v, repoRoot, cwdAbs, homeDir);
+      const isFileOp = category === "read" || category === "write";
+      return {
+        target: normalized,
+        touchedFile: isFileOp ? normalized : undefined,
+      };
+    }
+  }
+
+  if (category === "exec") {
+    for (const k of COMMAND_ARG_KEYS) {
+      const v = args[k];
+      if (typeof v === "string" && v.trim()) {
+        const oneLine = v.trim().replace(/\s+/g, " ");
+        return {
+          target: oneLine.length > 140 ? `${oneLine.slice(0, 140)}...` : oneLine,
+        };
+      }
+    }
+  }
+
+  for (const k of QUERY_ARG_KEYS) {
+    const v = args[k];
+    if (typeof v === "string" && v.trim()) {
+      const oneLine = v.trim().replace(/\s+/g, " ");
+      return {
+        target: oneLine.length > 140 ? `${oneLine.slice(0, 140)}...` : oneLine,
+      };
+    }
+  }
+
+  return {};
+}
+
+const FILE_BODY_ARG_KEYS = new Set([
+  "content",
+  "Content",
+  "file_text",
+  "new_string",
+  "old_string",
+  "new_str",
+  "old_str",
+  "Replacement",
+  "Target",
+  "ReplacementContent",
+  "TargetContent",
+  "CodeContent",
+  "patch",
+  "diff",
+  "edits",
+  "Edits",
+  "ReplacementChunks",
+]);
+
+function summarizeOmittedValue(val: unknown): Record<string, unknown> {
+  if (typeof val === "string") {
+    return {
+      omitted: true,
+      bytes: Buffer.byteLength(val, "utf8"),
+      lines: countLines(val),
+    };
+  }
+  const serialized = JSON.stringify(val) ?? "";
+  return {
+    omitted: true,
+    bytes: Buffer.byteLength(serialized, "utf8"),
+    items: Array.isArray(val) ? val.length : undefined,
+  };
+}
+
+function cleanNestedJsonValue(
+  val: unknown,
+  profile: RetentionProfile,
+  homeDir: string,
+): unknown {
+  if (typeof val === "string") {
+    return cleanText(val, profile, homeDir);
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => cleanNestedJsonValue(item, profile, homeDir));
+  }
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      out[k] = cleanNestedJsonValue(v, profile, homeDir);
+    }
+    return out;
+  }
+  return val;
+}
+
+export function sanitizeToolArgs(
+  category: ToolCategory,
+  args: Record<string, unknown> | undefined,
+  profile: RetentionProfile,
+  homeDir = os.homedir(),
+): Record<string, unknown> | undefined {
+  if (!args || profile.strip_tool_args) return undefined;
+
+  const inlineWriteLimit = profile.max_inline_write_body_bytes ?? 1_536;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (
+      profile.strip_file_body_in_args &&
+      category === "write" &&
+      FILE_BODY_ARG_KEYS.has(k)
+    ) {
+      if (inlineWriteLimit > 0 && v !== undefined) {
+        const cleanedVal = cleanNestedJsonValue(v, profile, homeDir);
+        const bytes =
+          typeof cleanedVal === "string"
+            ? Buffer.byteLength(cleanedVal, "utf8")
+            : Buffer.byteLength(JSON.stringify(cleanedVal) ?? "", "utf8");
+        if (bytes <= inlineWriteLimit) {
+          out[k] = cleanedVal;
+          continue;
+        }
+      }
+      out[k] = summarizeOmittedValue(v);
+      continue;
+    }
+
+    if (typeof v === "string") {
+      const cleaned = cleanText(v, profile, homeDir);
+      const bytes = Buffer.byteLength(cleaned, "utf8");
+      if (bytes > profile.max_tool_arg_value_bytes) {
+        if (profile.max_tool_arg_value_bytes <= 0) {
+          out[k] = { omitted: true, bytes };
+        } else {
+          out[k] = truncateHead(cleaned, profile.max_tool_arg_value_bytes).text;
+        }
+      } else {
+        out[k] = cleaned;
+      }
+    } else if (v !== undefined) {
+      const cleanedVal = cleanNestedJsonValue(v, profile, homeDir);
+      const serialized = JSON.stringify(cleanedVal);
+      if (serialized && Buffer.byteLength(serialized, "utf8") > profile.max_tool_arg_value_bytes * 2) {
+        out[k] = summarizeOmittedValue(cleanedVal);
+      } else {
+        out[k] = cleanedVal;
+      }
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function deriveTitle(
+  explicitTitle: string | undefined,
+  events: CanonicalEvent[],
+): string | undefined {
+  const firstUser = events.find(
+    (e): e is Extract<CanonicalEvent, { type: "user" }> =>
+      e.type === "user" && e.text.trim().length > 0,
+  );
+  const candidate = explicitTitle?.trim() || firstUser?.text.trim();
+  if (!candidate) return undefined;
+  const firstLine = candidate.replace(/\s+/g, " ").trim();
+  return firstLine.length > 100 ? `${firstLine.slice(0, 100)}…` : firstLine;
+}
+
+export interface SanitizeContext {
+  device: string;
+  project_id: string;
+  cwd_rel?: string;
+  repo_root?: string;
+  git_branch?: string;
+  git_commit?: string;
+  homeDir?: string;
+  isLocalNativeId?: boolean;
+  resolvedLineage?: SessionMeta["lineage"];
+  /** Optional map from child native_id -> { id, relPath } for populating subagent_ref */
+  childSessionResolver?: (childNativeId: string) =>
+    | { child_id: string; child_path: string; role?: string; summary?: string }
+    | undefined;
+}
+
+export function sanitizeSession(
+  raw: RawExtractedSession,
+  ctx: SanitizeContext,
+  profile: RetentionProfile = BUILTIN_PROFILES.default!,
+): CanonicalSession | null {
+  const homeDir = ctx.homeDir ?? os.homedir();
+  const allowedTypes = new Set<EventType>(profile.include_types);
+  const omitCategories = new Set<ToolCategory>(profile.tool_result_categories_omit);
+
+  const canonicalId = computeSessionId(
+    raw.agent,
+    raw.native_id,
+    ctx.isLocalNativeId
+      ? { device: ctx.device, createdAt: raw.created_at }
+      : undefined,
+  );
+
+  // Track tool_call metadata so matching tool_result inherits category & target
+  const callInfoById = new Map<
+    string,
+    { name: string; category: ToolCategory; target?: string }
+  >();
+  const touchedFiles = new Set<string>();
+  const events: CanonicalEvent[] = [];
+
+  let seq = 0;
+  let turns = 0;
+  let toolCalls = 0;
+  let subagents = 0;
+  let firstTs = raw.created_at;
+  let lastTs = raw.updated_at;
+
+  for (let idx = 0; idx < raw.events.length; idx++) {
+    const ev = raw.events[idx]!;
+    if (ev.ts) {
+      if (!firstTs || ev.ts < firstTs) firstTs = ev.ts;
+      if (!lastTs || ev.ts > lastTs) lastTs = ev.ts;
+    }
+
+    if (!allowedTypes.has(ev.type)) continue;
+    if (ev.type === "thinking" && !profile.keep_thinking) continue;
+
+    const baseFields = (textHint?: string) => {
+      seq += 1;
+      const eid = computeEventId({
+        nativeId: raw.native_id,
+        nativeEventId: ev.native_event_id,
+        subIndex: idx,
+        seq,
+        type: ev.type,
+        textHint,
+      });
+      return {
+        eid,
+        seq,
+        ...(ev.ts ? { ts: ev.ts } : {}),
+        ...(ev.parent_eid ? { parent_eid: ev.parent_eid } : {}),
+        ...(ev.branch ? { branch: ev.branch } : {}),
+      };
+    };
+
+    switch (ev.type) {
+      case "user": {
+        const text = cleanText(ev.text, profile, homeDir).trim();
+        if (!text && (!ev.attachments || ev.attachments.length === 0)) continue;
+        turns += 1;
+        events.push({
+          ...baseFields(text),
+          type: "user",
+          text,
+          ...(ev.attachments && ev.attachments.length > 0
+            ? { attachments: ev.attachments }
+            : {}),
+        });
+        break;
+      }
+
+      case "thinking": {
+        const cleaned = cleanText(ev.text, profile, homeDir).trim();
+        if (!cleaned && !ev.redacted) continue;
+        const { text } =
+          profile.max_thinking_bytes > 0
+            ? truncateHead(cleaned, profile.max_thinking_bytes)
+            : { text: cleaned };
+        events.push({
+          ...baseFields(text),
+          type: "thinking",
+          text,
+          ...(ev.model ? { model: ev.model } : {}),
+          ...(ev.redacted ? { redacted: true } : {}),
+        });
+        break;
+      }
+
+      case "assistant": {
+        const text = cleanText(ev.text, profile, homeDir).trim();
+        if (!text) continue;
+        events.push({
+          ...baseFields(text),
+          type: "assistant",
+          text,
+          ...(ev.model ? { model: ev.model } : {}),
+        });
+        break;
+      }
+
+      case "tool_call": {
+        const category = ev.category ?? classifyToolName(ev.name);
+        const extracted = extractToolTarget(
+          category,
+          ev.args,
+          ctx.repo_root,
+          raw.cwd_abs,
+          homeDir,
+        );
+        const target = ev.target
+          ? cleanText(ev.target, profile, homeDir)
+          : extracted.target
+            ? cleanText(extracted.target, profile, homeDir)
+            : undefined;
+        if (extracted.touchedFile) touchedFiles.add(extracted.touchedFile);
+        callInfoById.set(ev.call_id, { name: ev.name, category, target });
+
+        const cleanArgs = sanitizeToolArgs(category, ev.args, profile, homeDir);
+        toolCalls += 1;
+        events.push({
+          ...baseFields(`${ev.name}:${target ?? ""}`),
+          type: "tool_call",
+          call_id: ev.call_id,
+          name: ev.name,
+          category,
+          ...(target ? { target } : {}),
+          ...(cleanArgs ? { args: cleanArgs } : {}),
+        });
+        break;
+      }
+
+      case "tool_result": {
+        const callInfo = callInfoById.get(ev.call_id);
+        const category =
+          callInfo?.category ??
+          (ev.tool_name ? classifyToolName(ev.tool_name) : "other");
+
+        if (profile.only_error_tool_results && ev.ok) continue;
+
+        const rawText = ev.text ? cleanText(ev.text, profile, homeDir) : "";
+        const originalBytes = Buffer.byteLength(rawText, "utf8");
+        const originalLines = countLines(rawText);
+
+        // Contract rule: omit raw large file contents for configured categories (default: ["read"]) when ok
+        if (ev.ok && omitCategories.has(category)) {
+          events.push({
+            ...baseFields(`${ev.call_id}:omitted`),
+            type: "tool_result",
+            call_id: ev.call_id,
+            ok: true,
+            ...(originalBytes > 0
+              ? {
+                  truncated: {
+                    original_bytes: originalBytes,
+                    original_lines: originalLines,
+                    strategy: "omitted",
+                  },
+                }
+              : {}),
+          });
+          break;
+        }
+
+        const toolName = callInfo?.name ?? ev.tool_name;
+        const highValLimit = profile.max_high_value_tool_result_bytes ?? 8_192;
+        const okLimit =
+          profile.max_tool_result_bytes.ok > 0 &&
+          isHighValueResultTool(category, toolName)
+            ? Math.max(profile.max_tool_result_bytes.ok, highValLimit)
+            : profile.max_tool_result_bytes.ok;
+        const limit = ev.ok
+          ? okLimit
+          : profile.max_tool_result_bytes.error;
+        const { text, truncated } = truncateHeadTail(rawText, limit);
+        events.push({
+          ...baseFields(text || ev.call_id),
+          type: "tool_result",
+          call_id: ev.call_id,
+          ok: ev.ok,
+          ...(text ? { text } : {}),
+          ...(truncated ? { truncated } : {}),
+        });
+        break;
+      }
+
+      case "subagent_ref": {
+        const resolved = ctx.childSessionResolver?.(ev.child_native_id);
+        const childId =
+          ev.child_id ??
+          resolved?.child_id ??
+          computeSessionId(raw.agent, ev.child_native_id);
+        const childPath = ev.child_path ?? resolved?.child_path ?? `./${childId}.jsonl`;
+        subagents += 1;
+        events.push({
+          ...baseFields(childId),
+          type: "subagent_ref",
+          ...(ev.call_id ? { call_id: ev.call_id } : {}),
+          child_id: childId,
+          child_path: childPath,
+          ...(ev.role ?? resolved?.role ? { role: ev.role ?? resolved?.role } : {}),
+          ...(ev.prompt_brief
+            ? { prompt_brief: cleanText(ev.prompt_brief, profile, homeDir).slice(0, 300) }
+            : {}),
+          ...(ev.summary ?? resolved?.summary
+            ? {
+                summary: cleanText(
+                  (ev.summary ?? resolved?.summary)!,
+                  profile,
+                  homeDir,
+                ).slice(0, 600),
+              }
+            : {}),
+          ...(ev.status ? { status: ev.status } : {}),
+        });
+        break;
+      }
+
+      case "checkpoint": {
+        const checkpointLimit = profile.max_checkpoint_bytes ?? 24_576;
+        const cleaned = ev.text ? cleanText(ev.text, profile, homeDir) : undefined;
+        const text =
+          cleaned && checkpointLimit > 0
+            ? truncateHead(cleaned, checkpointLimit).text
+            : cleaned;
+        events.push({
+          ...baseFields(`${ev.kind}:${text ?? ""}`),
+          type: "checkpoint",
+          kind: ev.kind,
+          ...(text ? { text } : {}),
+          ...(ev.data ? { data: ev.data } : {}),
+        });
+        break;
+      }
+    }
+  }
+
+  // Skip empty shells (e.g. single-line error turn_ended in Cursor)
+  const hasDialogue = events.some(
+    (e) => e.type === "user" || e.type === "assistant",
+  );
+  if (profile.skip_empty_sessions && !hasDialogue) {
+    return null;
+  }
+
+  const nowIso = new Date().toISOString();
+  const createdAt = firstTs ?? nowIso;
+  const updatedAt = lastTs ?? createdAt;
+
+  const title = deriveTitle(
+    raw.title ? cleanText(raw.title, profile, homeDir) : undefined,
+    events,
+  );
+  const summary = raw.summary
+    ? cleanText(raw.summary, profile, homeDir).slice(0, 600)
+    : undefined;
+
+  const filesTouchedArr = Array.from(touchedFiles).sort().slice(0, 200);
+
+  const meta: SessionMeta = {
+    v: CONTRACT_VERSION,
+    type: "meta",
+    id: canonicalId,
+    native_id: raw.native_id,
+    agent: raw.agent,
+    ...(raw.agent_version ? { agent_version: raw.agent_version } : {}),
+    ...(raw.model ? { model: raw.model } : {}),
+    device: ctx.device,
+    project_id: ctx.project_id,
+    ...(ctx.cwd_rel ? { cwd_rel: ctx.cwd_rel } : {}),
+    ...(raw.git_branch ?? ctx.git_branch
+      ? { git_branch: raw.git_branch ?? ctx.git_branch }
+      : {}),
+    ...(raw.git_commit ?? ctx.git_commit
+      ? { git_commit: raw.git_commit ?? ctx.git_commit }
+      : {}),
+    ...(ctx.resolvedLineage ? { lineage: ctx.resolvedLineage } : {}),
+    ...(title ? { title } : {}),
+    ...(summary ? { summary } : {}),
+    ...(filesTouchedArr.length > 0 ? { files_touched: filesTouchedArr } : {}),
+    stats: {
+      events: events.length,
+      turns,
+      tool_calls: toolCalls,
+      subagents,
+      ...(raw.tokens_in !== undefined ? { tokens_in: raw.tokens_in } : {}),
+      ...(raw.tokens_out !== undefined ? { tokens_out: raw.tokens_out } : {}),
+    },
+    profile: profile.name,
+    created_at: createdAt,
+    updated_at: updatedAt,
+  };
+
+  return { meta, events };
+}
+
+/**
+ * Project an already-sanitized CanonicalSession through a slimmer RetentionProfile
+ * (e.g. `slim`, `dialogue`, or custom profile) for on-demand show/export.
+ */
+export function projectSession(
+  session: CanonicalSession,
+  profile: RetentionProfile,
+): CanonicalSession {
+  const allowed = new Set<EventType>(profile.include_types);
+  const omitCats = new Set<ToolCategory>(profile.tool_result_categories_omit);
+  const callInfoById = new Map<string, { cat: ToolCategory; name: string }>();
+
+  const out: CanonicalEvent[] = [];
+  let seq = 0;
+  let turns = 0;
+  let toolCalls = 0;
+  let subagents = 0;
+
+  for (const ev of session.events) {
+    if (!allowed.has(ev.type)) continue;
+    if (ev.type === "thinking" && !profile.keep_thinking) continue;
+
+    if (ev.type === "tool_call") {
+      const cat = ev.category ?? classifyToolName(ev.name);
+      callInfoById.set(ev.call_id, { cat, name: ev.name });
+      seq += 1;
+      toolCalls += 1;
+      out.push({
+        ...ev,
+        seq,
+        args: profile.strip_tool_args
+          ? undefined
+          : sanitizeToolArgs(cat, ev.args, profile),
+      });
+      continue;
+    }
+
+    if (ev.type === "tool_result") {
+      if (profile.only_error_tool_results && ev.ok) continue;
+      const info = callInfoById.get(ev.call_id);
+      const cat = info?.cat ?? "other";
+      seq += 1;
+      if (ev.ok && omitCats.has(cat)) {
+        out.push({
+          eid: ev.eid,
+          seq,
+          ...(ev.ts ? { ts: ev.ts } : {}),
+          type: "tool_result",
+          call_id: ev.call_id,
+          ok: true,
+          ...(ev.truncated ? { truncated: ev.truncated } : {}),
+        });
+      } else {
+        const highValLimit = profile.max_high_value_tool_result_bytes ?? 8_192;
+        const okLimit =
+          profile.max_tool_result_bytes.ok > 0 &&
+          isHighValueResultTool(cat, info?.name)
+            ? Math.max(profile.max_tool_result_bytes.ok, highValLimit)
+            : profile.max_tool_result_bytes.ok;
+        const limit = ev.ok
+          ? okLimit
+          : profile.max_tool_result_bytes.error;
+        const { text, truncated } = ev.text
+          ? truncateHeadTail(ev.text, limit)
+          : { text: undefined, truncated: ev.truncated };
+        out.push({
+          ...ev,
+          seq,
+          text: text || undefined,
+          truncated: truncated ?? ev.truncated,
+        });
+      }
+      continue;
+    }
+
+    if (ev.type === "checkpoint") {
+      const checkpointLimit = profile.max_checkpoint_bytes ?? 24_576;
+      const text =
+        ev.text && checkpointLimit > 0
+          ? truncateHead(ev.text, checkpointLimit).text
+          : ev.text;
+      seq += 1;
+      out.push({ ...ev, seq, ...(text ? { text } : {}) });
+      continue;
+    }
+
+    seq += 1;
+    if (ev.type === "user") turns += 1;
+    if (ev.type === "subagent_ref") subagents += 1;
+    out.push({ ...ev, seq });
+  }
+
+  return {
+    meta: {
+      ...session.meta,
+      profile: profile.name,
+      stats: {
+        ...session.meta.stats,
+        events: out.length,
+        turns,
+        tool_calls: toolCalls,
+        subagents,
+      },
+    },
+    events: out,
+  };
+}

@@ -1,0 +1,20 @@
+{
+  "name": "@xzctx/vault",
+  "version": "0.1.0",
+  "description": "JSONL session vault storage, local manifest derivation, search, and Git sync for xzctx",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "dependencies": {
+    "@xzctx/contract": "*",
+    "@xzctx/adapters": "*"
+  }
+}

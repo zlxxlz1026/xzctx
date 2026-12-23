@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist/server"
+  },
+  "references": [
+    { "path": "../contract" },
+    { "path": "../vault" }
+  ],
+  "include": ["src/**/*.ts"],
+  "exclude": ["client", "dist", "vite.config.ts"]
+}

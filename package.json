@@ -1,0 +1,26 @@
+{
+  "name": "xzctx",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Agent-friendly, zero-database JSONL session vault & cross-device Git sync for AI coding agents",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build:ts": "tsc -b packages/contract packages/adapters packages/vault packages/web packages/cli",
+    "build:web": "npm --workspace @xzctx/web run build:client",
+    "build": "npm run build:ts && ([ ! -f packages/web/index.html ] || npm run build:web)",
+    "typecheck": "tsc -b --emitDeclarationOnly packages/contract packages/adapters packages/vault packages/web packages/cli",
+    "test": "npm run build:ts && node --test 'packages/*/dist/**/*.test.js'",
+    "xzctx": "node packages/cli/dist/bin.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

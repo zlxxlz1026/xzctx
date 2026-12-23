@@ -1,0 +1,255 @@
+/* ==========================================================================
+   3-Zone Adaptive Workbench Layout & Phase-2 Selection Seam
+   ========================================================================== */
+
+.app-shell {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr) auto;
+  height: 100dvh;
+  width: 100vw;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.app-shell.sidebar-collapsed {
+  grid-template-columns: 0px minmax(0, 1fr) auto;
+}
+
+/* Zone 1: Left Sidebar */
+.sidebar-zone {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-width: 0;
+  background: var(--bg-chrome);
+  border-right: 1px solid var(--border-subtle);
+  overflow: hidden;
+  transition: transform var(--dur-normal) var(--ease-out);
+  z-index: 20;
+}
+
+.app-shell.sidebar-collapsed .sidebar-zone {
+  border-right: none;
+  pointer-events: none;
+  opacity: 0;
+}
+
+/* Zone 2: Center Conversation Canvas */
+.canvas-zone {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-width: 0;
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+.canvas-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scroll-behavior: smooth;
+}
+
+.reading-column {
+  width: 100%;
+  max-width: calc(var(--reading-measure) + 64px);
+  margin: 0 auto;
+  padding: 28px 32px 96px;
+}
+
+/* Zone 3: Right Contextual Drawer */
+.drawer-zone {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  width: var(--inspector-width);
+  background: var(--bg-chrome);
+  border-left: 1px solid var(--border-subtle);
+  overflow: hidden;
+  z-index: 30;
+}
+
+/* Holds docked inspector column width when Mode B Slide-Over elevates to position:fixed
+   so center reading canvas width & scroll position never shift */
+.drawer-dock-spacer {
+  width: var(--inspector-width);
+  height: 100dvh;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+/* Click-away scrim for Mode A Inspector only when overlaid (<= 1319px) */
+.inspector-overlay-scrim {
+  display: none;
+}
+
+/* When Mode B Subagent Slide-Over is open on wide screens, elevate & widen cleanly
+   without crushing center reading canvas below 600px */
+.drawer-zone.drawer-slideover {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: var(--slideover-width);
+  background: var(--bg-canvas);
+  border-left: 1px solid var(--border-default);
+  box-shadow: var(--shadow-drawer);
+  animation: slideInRight 180ms var(--ease-out);
+  z-index: 45;
+}
+
+.drawer-scrim {
+  position: fixed;
+  inset: 0;
+  background: var(--bg-scrim);
+  z-index: 40;
+  animation: fadeInScale 140ms ease;
+}
+
+.mobile-sidebar-scrim {
+  display: none;
+}
+
+/* Medium screens (960px – 1319px): Inspector also renders as elevated sheet */
+@media (max-width: 1319px) {
+  :root {
+    --sidebar-width: 284px;
+  }
+
+  .app-shell {
+    grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  }
+
+  .app-shell.sidebar-collapsed {
+    grid-template-columns: 0px minmax(0, 1fr);
+  }
+
+  .drawer-zone {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(380px, 90vw);
+    box-shadow: var(--shadow-drawer);
+    border-left: 1px solid var(--border-default);
+    animation: slideInRight 180ms var(--ease-out);
+    z-index: 45;
+  }
+
+  .drawer-zone.drawer-slideover {
+    width: min(560px, 92vw);
+  }
+
+  .drawer-dock-spacer {
+    display: none;
+  }
+
+  .inspector-overlay-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: var(--bg-scrim);
+    z-index: 40;
+    animation: fadeInScale 140ms ease;
+  }
+}
+
+/* Compact screens (< 960px): Single-pane canvas + left & right slide drawers */
+@media (max-width: 959px) {
+  .app-shell,
+  .app-shell.sidebar-collapsed {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sidebar-zone {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: min(320px, 88vw);
+    box-shadow: 12px 0 36px rgba(0, 0, 0, 0.28);
+    transform: translateX(0);
+    opacity: 1 !important;
+    pointer-events: auto !important;
+    z-index: 50;
+  }
+
+  .app-shell.sidebar-collapsed .sidebar-zone {
+    transform: translateX(-102%);
+    pointer-events: none !important;
+  }
+
+  .mobile-sidebar-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: var(--bg-scrim);
+    z-index: 45;
+  }
+
+  .reading-column {
+    padding: 20px 18px 80px;
+  }
+}
+
+/* ==========================================================================
+   Performance & Phase-2 Selection Seam
+   ========================================================================== */
+.turn-group {
+  scroll-margin-top: 16px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 6px 0 28px;
+  border-radius: var(--radius-md);
+}
+
+.turn-group + .turn-group {
+  padding-top: 8px;
+}
+
+.turn-group.turn-highlight-pulse {
+  animation: turnHighlightPulse 1.4s var(--ease-out);
+}
+
+.turn-group.drawer-variant {
+  content-visibility: visible;
+  gap: 10px;
+  padding: 4px 0 18px;
+}
+
+/* Zero-footprint seam wrapper in Phase 1; expands cleanly when Phase 2 activates range mode */
+.event-node {
+  position: relative;
+}
+
+.selection-active .event-node,
+.selection-active .turn-group {
+  padding-left: 28px;
+}
+
+.event-node[data-selected="true"]::before,
+.turn-group[data-selected="true"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent-focus);
+}
+
+.event-gutter {
+  position: absolute;
+  left: 0;
+  top: 4px;
+  width: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
