@@ -19,7 +19,9 @@ import {
 } from "@xzctx/vault";
 import {
   startWebServer,
+  type AnnotationUpdateResponse,
   type DeleteSessionResponse,
+  type HandoffResponse,
   type SessionDetailResponse,
   type SessionListResponse,
   type StarToggleResponse,
@@ -1018,5 +1020,104 @@ describe("@xzctx/web server API and static SPA serving", () => {
       headers: { Origin: "http://localhost:5173", "Sec-Fetch-Site": "same-site" },
     });
     assert.equal(rAllowed.status, 200);
+
+    // CSRF also blocks cross-origin PATCH /annotation and POST /handoff
+    for (const [urlPath, method] of [
+      ["/api/sessions/ses_bbbb33330003/annotation", "PATCH"],
+      ["/api/sessions/ses_bbbb33330003/handoff", "POST"],
+    ] as const) {
+      const rBad = await fetch(`${handle.url}${urlPath}`, {
+        method,
+        headers: {
+          Origin: "https://evil.example.com",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(rBad.status, 403);
+    }
+  });
+
+  it("supports annotations (rename, notes, tags), tag filtering, stats.by_tag, handoff slicing, and export slicing", async () => {
+    const annVault = path.join(tmpRoot, "vault-ann-handoff-test");
+    fs.cpSync(vaultDir, annVault, { recursive: true });
+    const h = await startWebServer({
+      vaultDir: annVault,
+      host: "127.0.0.1",
+      port: 0,
+      clientDir,
+    });
+    try {
+      // PATCH /api/sessions/:id/annotation
+      const rPatch = await fetch(`${h.url}/api/sessions/ses_aaaa11110001/annotation`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Renamed OAuth Race Fix",
+          note: "Keep mutex per tenant",
+          tags: ["OAuth", "Critical Bug"],
+        }),
+      });
+      assert.equal(rPatch.status, 200);
+      const patched = (await rPatch.json()) as AnnotationUpdateResponse;
+      assert.equal(patched.title, "Renamed OAuth Race Fix");
+      assert.equal(patched.note, "Keep mutex per tenant");
+      assert.deepEqual(patched.tags, ["critical-bug", "oauth"]);
+
+      // GET /api/stats exposes by_tag
+      const statsRes = (await (await fetch(`${h.url}/api/stats`)).json()) as StatsResponse;
+      assert.ok(statsRes.by_tag.some((t) => t.tag === "oauth" && t.sessions === 1));
+
+      // GET /api/sessions?tag=oauth filters accurately and overlays title & note
+      const listRes = (await (
+        await fetch(`${h.url}/api/sessions?tag=oauth`)
+      ).json()) as SessionListResponse;
+      assert.equal(listRes.total, 1);
+      assert.equal(listRes.items[0]?.id, "ses_aaaa11110001");
+      assert.equal(listRes.items[0]?.title, "Renamed OAuth Race Fix");
+      assert.equal(listRes.items[0]?.note, "Keep mutex per tenant");
+
+      // GET /api/sessions/:id returns overlaid meta + original_title + annotation
+      const detRes = (await (
+        await fetch(`${h.url}/api/sessions/ses_aaaa11110001`)
+      ).json()) as SessionDetailResponse;
+      assert.equal(detRes.meta.title, "Renamed OAuth Race Fix");
+      assert.equal(detRes.original_title, "Fix OAuth refresh race condition");
+      assert.equal(detRes.annotation?.note, "Keep mutex per tenant");
+
+      // POST /api/sessions/:id/handoff slices by eids and respects max_chars
+      const firstTwoEids = detRes.events.slice(0, 2).map((e) => e.eid);
+      const rHf = await fetch(`${h.url}/api/sessions/ses_aaaa11110001/handoff`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          eids: firstTwoEids,
+          format: "md",
+          check_git: true,
+        }),
+      });
+      assert.equal(rHf.status, 200);
+      const hf = (await rHf.json()) as HandoffResponse;
+      assert.equal(hf.selected_events, 2);
+      assert.ok(hf.content.includes("Renamed OAuth Race Fix"));
+      assert.ok(hf.content.includes("Keep mutex per tenant"));
+      assert.ok(hf.git_drift !== undefined);
+
+      // GET /api/sessions/:id/export?turns=1&handoff=1&format=jsonl
+      const rExp = await fetch(
+        `${h.url}/api/sessions/ses_aaaa11110001/export?turns=1&handoff=1&format=jsonl`,
+      );
+      assert.equal(rExp.status, 200);
+      const parsed = parseCanonicalJsonl(await rExp.text());
+      assert.equal(parsed.meta.title, "Renamed OAuth Race Fix");
+
+      // Invalid turns -> 400
+      const rBadTurns = await fetch(
+        `${h.url}/api/sessions/ses_aaaa11110001/export?turns=99-1`,
+      );
+      assert.equal(rBadTurns.status, 400);
+    } finally {
+      await h.close();
+    }
   });
 });

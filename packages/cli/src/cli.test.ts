@@ -367,4 +367,626 @@ describe("@xzctx/cli star, delete/rm, restore, audit, flag hygiene, and find fil
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("supports rename, note, tag, annotate, find --tag, and handoff (--turns, --max-chars, md/jsonl, -o)", async () => {
+    const tmp = makeTempDir("xzctx-cli-curate-");
+    const vaultDir = path.join(tmp, "vault");
+    initVault({ vaultDir, device: "cli-mac", initGit: false });
+
+    writeSession(
+      vaultDir,
+      "sessions/codex/2026-12/20261224-1000__multi-turn__9999aaaa.jsonl",
+      {
+        meta: {
+          v: CONTRACT_VERSION,
+          type: "meta",
+          id: "ses_9999aaaa0001",
+          native_id: "mt-1",
+          agent: "codex",
+          model: "gpt-5",
+          device: "cli-mac",
+          project_id: "github.com/acme/demo",
+          title: "Original Multi Turn",
+          files_touched: ["src/a.ts", "src/b.ts"],
+          stats: { events: 6, turns: 3, tool_calls: 0, subagents: 0 },
+          profile: "default",
+          created_at: "2026-12-24T10:00:00.000Z",
+          updated_at: "2026-12-24T10:15:00.000Z",
+        },
+        events: [
+          { eid: "e1", seq: 1, type: "user", text: "Turn one question" },
+          { eid: "e2", seq: 2, type: "assistant", text: "Turn one answer" },
+          { eid: "e3", seq: 3, type: "user", text: "Turn two question" },
+          { eid: "e4", seq: 4, type: "assistant", text: "Turn two detailed answer" },
+          { eid: "e5", seq: 5, type: "user", text: "Turn three final question" },
+          { eid: "e6", seq: 6, type: "assistant", text: "Turn three final answer" },
+        ],
+      },
+    );
+    rebuildManifest(vaultDir);
+
+    try {
+      // rename
+      const rRen = await captureCli(["rename", "9999aaaa", "Custom Auth Title", "--vault", vaultDir]);
+      assert.equal(rRen.code, 0);
+      assert.ok(rRen.stdout.includes("Custom Auth Title"));
+
+      // note
+      const rNote = await captureCli(["note", "9999aaaa", "Key decision: single-flight", "--vault", vaultDir]);
+      assert.equal(rNote.code, 0);
+      const rNoteView = await captureCli(["note", "9999aaaa", "--vault", vaultDir]);
+      assert.equal(rNoteView.stdout.trim(), "Key decision: single-flight");
+
+      // tag add, list, rm
+      const rTagAdd = await captureCli(["tag", "9999aaaa", "auth", "bug", "--vault", vaultDir]);
+      assert.equal(rTagAdd.code, 0);
+      assert.ok(rTagAdd.stdout.includes("#auth"));
+
+      const rTagList = await captureCli(["tag", "--list", "--vault", vaultDir, "--json"]);
+      assert.equal(rTagList.code, 0);
+      const tagList = JSON.parse(rTagList.stdout) as Array<{ tag: string; sessions: number }>;
+      assert.equal(tagList.length, 2);
+
+      // find --tag
+      const rFindTag = await captureCli(["find", "--tag", "auth", "--vault", vaultDir]);
+      assert.equal(rFindTag.code, 0);
+      assert.ok(rFindTag.stdout.includes("Custom Auth Title"));
+      assert.ok(rFindTag.stdout.includes("#auth"));
+      assert.ok(rFindTag.stdout.includes("Key decision: single-flight"));
+
+      const rFindMiss = await captureCli(["find", "--tag", "nonexistent", "--vault", vaultDir]);
+      assert.equal(rFindMiss.code, 0);
+      assert.ok(rFindMiss.stdout.includes("No matching sessions"));
+
+      // annotate combined update
+      const rAnn = await captureCli([
+        "annotate",
+        "9999aaaa",
+        "--add-tag",
+        "v2",
+        "--rm-tag",
+        "bug",
+        "--vault",
+        vaultDir,
+        "--json",
+      ]);
+      assert.equal(rAnn.code, 0);
+      const annJson = JSON.parse(rAnn.stdout) as { effective_tags: string[] };
+      assert.deepEqual(annJson.effective_tags, ["auth", "v2"]);
+
+      // handoff turns 2-3 to file (md) and jsonl stdout
+      const outMd = path.join(tmp, "handoff.md");
+      const rHf = await captureCli([
+        "handoff",
+        "9999aaaa",
+        "--turns",
+        "2-3",
+        "--no-git-check",
+        "-o",
+        outMd,
+        "--vault",
+        vaultDir,
+      ]);
+      assert.equal(rHf.code, 0);
+      const mdContent = fs.readFileSync(outMd, "utf8");
+      assert.ok(mdContent.includes("Custom Auth Title"));
+      assert.ok(mdContent.includes("Key decision: single-flight"));
+      assert.ok(mdContent.includes("Turn two detailed answer"));
+      assert.ok(mdContent.includes("Turn three final answer"));
+      assert.equal(mdContent.includes("Turn one answer"), false);
+
+      // export --turns last:1 --format jsonl
+      const rExp = await captureCli([
+        "export",
+        "9999aaaa",
+        "--turns",
+        "last:1",
+        "--format",
+        "jsonl",
+        "--vault",
+        vaultDir,
+      ]);
+      assert.equal(rExp.code, 0);
+      const lines = rExp.stdout.trim().split("\n");
+      assert.equal(lines.length, 3); // 1 meta + 2 events (turn 3)
+      assert.ok(lines[0]!.includes("Custom Auth Title"));
+
+      // rename --clear reverts to original title
+      const rClearTitle = await captureCli(["rename", "9999aaaa", "--clear", "--vault", vaultDir]);
+      assert.equal(rClearTitle.code, 0);
+      assert.ok(rClearTitle.stdout.includes("Original Multi Turn"));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("merges repeated list-valued CLI flags (--add-tag, --rm-tag, --tags, tag --rm/--remove/--set, find --tag/--agent, --eids, --turns)", async () => {
+    const tmp = makeTempDir("xzctx-cli-repeat-flags-");
+    const vaultDir = path.join(tmp, "vault");
+    initVault({ vaultDir, device: "cli-mac", initGit: false });
+
+    writeSession(
+      vaultDir,
+      "sessions/codex/2026-12/20261224-1100__codex-sess__aaaa1111.jsonl",
+      {
+        meta: {
+          v: CONTRACT_VERSION,
+          type: "meta",
+          id: "ses_aaaa11110001",
+          native_id: "rep-1",
+          agent: "codex",
+          device: "cli-mac",
+          project_id: "github.com/acme/demo",
+          title: "Codex Session",
+          stats: { events: 6, turns: 3, tool_calls: 0, subagents: 0 },
+          profile: "default",
+          created_at: "2026-12-24T11:00:00.000Z",
+          updated_at: "2026-12-24T11:05:00.000Z",
+        },
+        events: [
+          { eid: "e1", seq: 1, type: "user", text: "Turn 1 prompt" },
+          { eid: "e2", seq: 2, type: "assistant", text: "Turn 1 reply" },
+          { eid: "e3", seq: 3, type: "user", text: "Turn 2 prompt" },
+          { eid: "e4", seq: 4, type: "assistant", text: "Turn 2 reply" },
+          { eid: "e5", seq: 5, type: "user", text: "Turn 3 prompt" },
+          { eid: "e6", seq: 6, type: "assistant", text: "Turn 3 reply" },
+        ],
+      },
+    );
+
+    writeSession(
+      vaultDir,
+      "sessions/claude-code/2026-12/20261224-1110__claude-sess__bbbb2222.jsonl",
+      {
+        meta: {
+          v: CONTRACT_VERSION,
+          type: "meta",
+          id: "ses_bbbb22220002",
+          native_id: "rep-2",
+          agent: "claude-code",
+          device: "cli-mac",
+          project_id: "github.com/acme/demo",
+          title: "Claude Session",
+          stats: { events: 2, turns: 1, tool_calls: 0, subagents: 0 },
+          profile: "default",
+          created_at: "2026-12-24T11:10:00.000Z",
+          updated_at: "2026-12-24T11:15:00.000Z",
+        },
+        events: [
+          { eid: "c1", seq: 1, type: "user", text: "Claude turn" },
+          { eid: "c2", seq: 2, type: "assistant", text: "Claude reply" },
+        ],
+      },
+    );
+
+    writeSession(
+      vaultDir,
+      "sessions/opencode/2026-12/20261224-1120__opencode-sess__cccc3333.jsonl",
+      {
+        meta: {
+          v: CONTRACT_VERSION,
+          type: "meta",
+          id: "ses_cccc33330003",
+          native_id: "rep-3",
+          agent: "opencode",
+          device: "cli-mac",
+          project_id: "github.com/acme/demo",
+          title: "OpenCode Session",
+          stats: { events: 2, turns: 1, tool_calls: 0, subagents: 0 },
+          profile: "default",
+          created_at: "2026-12-24T11:20:00.000Z",
+          updated_at: "2026-12-24T11:25:00.000Z",
+        },
+        events: [
+          { eid: "o1", seq: 1, type: "user", text: "OpenCode turn" },
+          { eid: "o2", seq: 2, type: "assistant", text: "OpenCode reply" },
+        ],
+      },
+    );
+    rebuildManifest(vaultDir);
+
+    try {
+      // 1. Repeated annotate --add-tag (space-separated, inline =, comma-mixed) + single-valued --title last-wins
+      const rAdd = await captureCli([
+        "annotate",
+        "aaaa1111",
+        "--title",
+        "First Title",
+        "--title",
+        "Final Title",
+        "--add-tag",
+        "alpha",
+        "--add-tag",
+        "beta",
+        "--add-tag=gamma,delta",
+        "--vault",
+        vaultDir,
+        "--json",
+      ]);
+      assert.equal(rAdd.code, 0);
+      const addJson = JSON.parse(rAdd.stdout) as {
+        effective_title: string;
+        effective_tags: string[];
+      };
+      assert.equal(addJson.effective_title, "Final Title");
+      assert.deepEqual(addJson.effective_tags, ["alpha", "beta", "delta", "gamma"]);
+
+      // 2. Repeated annotate --rm-tag removes all specified occurrences
+      const rRmTag = await captureCli([
+        "annotate",
+        "aaaa1111",
+        "--rm-tag",
+        "alpha",
+        "--rm-tag=gamma",
+        "--vault",
+        vaultDir,
+        "--json",
+      ]);
+      assert.equal(rRmTag.code, 0);
+      const rmTagJson = JSON.parse(rRmTag.stdout) as { effective_tags: string[] };
+      assert.deepEqual(rmTagJson.effective_tags, ["beta", "delta"]);
+
+      // 3. Repeated annotate --tags replaces with merged union
+      const rSetAnn = await captureCli([
+        "annotate",
+        "aaaa1111",
+        "--tags",
+        "one",
+        "--tags",
+        "two,three",
+        "--vault",
+        vaultDir,
+        "--json",
+      ]);
+      assert.equal(rSetAnn.code, 0);
+      assert.deepEqual(
+        (JSON.parse(rSetAnn.stdout) as { effective_tags: string[] }).effective_tags,
+        ["one", "three", "two"],
+      );
+
+      // 4. Repeated tag --rm and mixed --rm / --remove, plus repeated --set
+      const rTagRm = await captureCli([
+        "tag",
+        "aaaa1111",
+        "--rm",
+        "one",
+        "--remove",
+        "two",
+        "--vault",
+        vaultDir,
+        "--json",
+      ]);
+      assert.equal(rTagRm.code, 0);
+      assert.deepEqual(
+        (JSON.parse(rTagRm.stdout) as { effective_tags: string[] }).effective_tags,
+        ["three"],
+      );
+
+      const rTagSet = await captureCli([
+        "tag",
+        "aaaa1111",
+        "--set",
+        "auth",
+        "--set",
+        "v2",
+        "--vault",
+        vaultDir,
+        "--json",
+      ]);
+      assert.equal(rTagSet.code, 0);
+      assert.deepEqual(
+        (JSON.parse(rTagSet.stdout) as { effective_tags: string[] }).effective_tags,
+        ["auth", "v2"],
+      );
+
+      // Give bbbb2222 only #v2 (not #auth) so find --tag auth --tag v2 proves #auth was NOT dropped
+      const rTagB = await captureCli([
+        "tag",
+        "bbbb2222",
+        "v2",
+        "--vault",
+        vaultDir,
+      ]);
+      assert.equal(rTagB.code, 0);
+
+      // 5. Repeated find --tag requires ALL repeated tags
+      const rFindTags = await captureCli([
+        "find",
+        "--tag",
+        "auth",
+        "--tag",
+        "v2",
+        "--vault",
+        vaultDir,
+        "--json",
+      ]);
+      assert.equal(rFindTags.code, 0);
+      const tagHits = JSON.parse(rFindTags.stdout) as Array<{ entry: { id: string } }>;
+      assert.deepEqual(
+        tagHits.map((h) => h.entry.id),
+        ["ses_aaaa11110001"],
+      );
+
+      // 6. Repeated find --agent includes ALL repeated agents and excludes others
+      const rFindAgents = await captureCli([
+        "find",
+        "--agent",
+        "codex",
+        "--agent",
+        "claude-code",
+        "--vault",
+        vaultDir,
+        "--json",
+      ]);
+      assert.equal(rFindAgents.code, 0);
+      const agentHits = JSON.parse(rFindAgents.stdout) as Array<{ entry: { id: string } }>;
+      assert.deepEqual(
+        agentHits.map((h) => h.entry.id).sort(),
+        ["ses_aaaa11110001", "ses_bbbb22220002"],
+      );
+
+      // 6b. Repeated --agent on collect --dry-run and doctor (with isolated temp agent_roots)
+      const emptyCodex = path.join(tmp, "empty-codex");
+      const emptyOpencode = path.join(tmp, "empty-opencode");
+      fs.mkdirSync(emptyCodex, { recursive: true });
+      fs.mkdirSync(emptyOpencode, { recursive: true });
+      const devCfgPath = getDeviceConfigPath(vaultDir);
+      const devCfg = JSON.parse(fs.readFileSync(devCfgPath, "utf8")) as Record<string, unknown>;
+      devCfg.agent_roots = { codex: [emptyCodex], opencode: [emptyOpencode] };
+      fs.writeFileSync(devCfgPath, `${JSON.stringify(devCfg, null, 2)}\n`, "utf8");
+
+      const rCollectAgents = await captureCli([
+        "collect",
+        "--dry-run",
+        "--agent",
+        "codex",
+        "--agent",
+        "opencode",
+        "--vault",
+        vaultDir,
+        "--json",
+      ]);
+      assert.equal(rCollectAgents.code, 0);
+      const colAgents = JSON.parse(rCollectAgents.stdout) as {
+        by_agent: Array<{ agent: string }>;
+      };
+      assert.deepEqual(
+        colAgents.by_agent.map((a) => a.agent).sort(),
+        ["codex", "opencode"],
+      );
+
+      const rDoctorAgents = await captureCli([
+        "doctor",
+        "--agent",
+        "codex",
+        "--agent",
+        "opencode",
+        "--vault",
+        vaultDir,
+        "--json",
+      ]);
+      assert.equal(rDoctorAgents.code, 0);
+      const docAgents = JSON.parse(rDoctorAgents.stdout) as {
+        by_agent: Array<{ agent: string }>;
+      };
+      assert.deepEqual(
+        docAgents.by_agent.map((a) => a.agent).sort(),
+        ["codex", "opencode"],
+      );
+
+      // 7. Repeated --eids merges all specified event IDs
+      const rEids = await captureCli([
+        "handoff",
+        "aaaa1111",
+        "--eids",
+        "e1",
+        "--eids",
+        "e4",
+        "--format",
+        "jsonl",
+        "--no-git-check",
+        "--vault",
+        vaultDir,
+      ]);
+      assert.equal(rEids.code, 0);
+      const eidLines = rEids.stdout
+        .trim()
+        .split("\n")
+        .slice(1)
+        .map((line) => (JSON.parse(line) as { eid: string }).eid);
+      assert.deepEqual(eidLines, ["e1", "e4"]);
+
+      // 8. Repeated --turns merges turn ranges, and combines cleanly with repeated --eids
+      const rTurns = await captureCli([
+        "show",
+        "aaaa1111",
+        "--turns",
+        "1",
+        "--turns",
+        "3",
+        "--format",
+        "jsonl",
+        "--vault",
+        vaultDir,
+      ]);
+      assert.equal(rTurns.code, 0);
+      const turnEids = rTurns.stdout
+        .trim()
+        .split("\n")
+        .slice(1)
+        .map((line) => (JSON.parse(line) as { eid: string }).eid);
+      assert.deepEqual(turnEids, ["e1", "e2", "e5", "e6"]);
+
+      const rCombined = await captureCli([
+        "handoff",
+        "aaaa1111",
+        "--turns",
+        "1",
+        "--eids",
+        "e4",
+        "--eids",
+        "e6",
+        "--format",
+        "jsonl",
+        "--no-git-check",
+        "--vault",
+        vaultDir,
+      ]);
+      assert.equal(rCombined.code, 0);
+      const combinedEids = rCombined.stdout
+        .trim()
+        .split("\n")
+        .slice(1)
+        .map((line) => (JSON.parse(line) as { eid: string }).eid);
+      assert.deepEqual(combinedEids, ["e1", "e2", "e4", "e6"]);
+
+      // Open-ended negative-prefix turn range (`-2`) still parses as value, not unknown flag
+      const rNegTurns = await captureCli([
+        "show",
+        "aaaa1111",
+        "--turns",
+        "-2",
+        "--format",
+        "jsonl",
+        "--vault",
+        vaultDir,
+      ]);
+      assert.equal(rNegTurns.code, 0);
+      const negTurnEids = rNegTurns.stdout
+        .trim()
+        .split("\n")
+        .slice(1)
+        .map((line) => (JSON.parse(line) as { eid: string }).eid);
+      assert.deepEqual(negTurnEids, ["e1", "e2", "e3", "e4"]);
+
+      // 8b. Positional tag additions mixed with repeated --rm in one `xzctx tag` call
+      const rTagMixed = await captureCli([
+        "tag",
+        "aaaa1111",
+        "release",
+        "keep",
+        "--rm",
+        "auth",
+        "--rm",
+        "v2",
+        "--vault",
+        vaultDir,
+        "--json",
+      ]);
+      assert.equal(rTagMixed.code, 0);
+      assert.deepEqual(
+        (JSON.parse(rTagMixed.stdout) as { effective_tags: string[] }).effective_tags,
+        ["keep", "release"],
+      );
+
+      // annotate --tags "" clears all user tags
+      const rClearTags = await captureCli([
+        "annotate",
+        "aaaa1111",
+        "--tags",
+        "",
+        "--vault",
+        vaultDir,
+        "--json",
+      ]);
+      assert.equal(rClearTags.code, 0);
+      assert.deepEqual(
+        (JSON.parse(rClearTags.stdout) as { effective_tags: string[] }).effective_tags,
+        [],
+      );
+
+      // 8c. Alias last-wins obeys CLI token order (-o a.md --out b.md writes b.md only)
+      const outA = path.join(tmp, "out-a.md");
+      const outB = path.join(tmp, "out-b.md");
+      const rAliasOut = await captureCli([
+        "handoff",
+        "aaaa1111",
+        "-o",
+        outA,
+        "--out",
+        outB,
+        "--no-git-check",
+        "--vault",
+        vaultDir,
+      ]);
+      assert.equal(rAliasOut.code, 0);
+      assert.equal(fs.existsSync(outA), false);
+      assert.equal(fs.existsSync(outB), true);
+
+      // 9. Edge cases: missing value on repeated & short flags, and empty list filters fail cleanly
+      const rMissing = await captureCli([
+        "annotate",
+        "aaaa1111",
+        "--add-tag",
+        "ok",
+        "--add-tag",
+        "--json",
+        "--vault",
+        vaultDir,
+      ]);
+      assert.equal(rMissing.code, 1);
+      assert.match(rMissing.stderr, /Option "--add-tag" requires a value/);
+
+      const rShortMissing = await captureCli([
+        "handoff",
+        "aaaa1111",
+        "-o",
+        "--json",
+        "--no-git-check",
+        "--vault",
+        vaultDir,
+      ]);
+      assert.equal(rShortMissing.code, 1);
+      assert.match(rShortMissing.stderr, /Option "-o" requires a value/);
+
+      const rEmptyEids = await captureCli([
+        "handoff",
+        "aaaa1111",
+        "--eids",
+        "",
+        "--no-git-check",
+        "--vault",
+        vaultDir,
+      ]);
+      assert.equal(rEmptyEids.code, 1);
+      assert.match(rEmptyEids.stderr, /Selection matched 0 events/);
+
+      const rEmptyTurns = await captureCli([
+        "handoff",
+        "aaaa1111",
+        "--turns",
+        "",
+        "--turns",
+        "",
+        "--no-git-check",
+        "--vault",
+        vaultDir,
+      ]);
+      assert.equal(rEmptyTurns.code, 1);
+      assert.match(rEmptyTurns.stderr, /Turn selector cannot be empty/);
+
+      for (const emptyAgentArgs of [
+        ["find", "--agent", "", "--vault", vaultDir],
+        ["find", "--agent", "", "--agent", "", "--vault", vaultDir],
+        ["collect", "--agent", "", "--dry-run", "--vault", vaultDir],
+        ["doctor", "--agent", "", "--vault", vaultDir],
+      ]) {
+        const res = await captureCli(emptyAgentArgs);
+        assert.equal(res.code, 1);
+        assert.match(res.stderr, /Option "--agent" requires at least one agent name/);
+      }
+
+      for (const emptyTagArgs of [
+        ["find", "--tag", "", "--vault", vaultDir],
+        ["find", "--tag", "", "--tag", "", "--vault", vaultDir],
+        ["find", "--tag", "#", "--vault", vaultDir],
+      ]) {
+        const res = await captureCli(emptyTagArgs);
+        assert.equal(res.code, 1);
+        assert.match(res.stderr, /Option "--tag" requires at least one valid tag/);
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

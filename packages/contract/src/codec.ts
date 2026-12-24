@@ -1,10 +1,12 @@
 import {
   CanonicalEventSchema,
+  SessionAnnotationRecordSchema,
   SessionMetaSchema,
   StarRecordSchema,
   TombstoneRecordSchema,
   type CanonicalEvent,
   type CanonicalSession,
+  type SessionAnnotationRecord,
   type SessionMeta,
   type StarRecord,
   type TombstoneRecord,
@@ -120,19 +122,39 @@ export function mergeCanonicalJsonl(
   return { meta, events: renumbered };
 }
 
+export interface ExportMarkdownOptions {
+  /** Optional user-authored remark/note from annotations.jsonl */
+  note?: string;
+  /** Optional custom title override from annotations.jsonl */
+  title?: string;
+  /** Optional merged tags list */
+  tags?: string[];
+}
+
 /**
  * Render a CanonicalSession into concise Markdown (for human inspection or Markdown export).
  */
-export function exportToMarkdown(session: CanonicalSession): string {
+export function exportToMarkdown(
+  session: CanonicalSession,
+  opts?: ExportMarkdownOptions,
+): string {
   const { meta, events } = session;
   const out: string[] = [];
+  const effectiveTitle = opts?.title ?? meta.title ?? meta.id;
+  const effectiveTags = opts?.tags ?? meta.tags;
 
-  out.push(`# ${meta.title ?? meta.id}`);
+  out.push(`# ${effectiveTitle}`);
   out.push("");
   out.push(`- **ID**: \`${meta.id}\` (native: \`${meta.native_id}\`)`);
   out.push(`- **Agent**: \`${meta.agent}\`${meta.model ? ` · **Model**: \`${meta.model}\`` : ""}`);
   out.push(`- **Project**: \`${meta.project_id}\`${meta.git_branch ? ` (\`${meta.git_branch}\`)` : ""}`);
   out.push(`- **Device**: \`${meta.device}\` · **Time**: ${meta.created_at} → ${meta.updated_at}`);
+  if (effectiveTags && effectiveTags.length > 0) {
+    out.push(`- **Tags**: ${effectiveTags.map((t) => `\`#${t}\``).join(", ")}`);
+  }
+  if (opts?.note && opts.note.trim()) {
+    out.push(`- **Note**: ${opts.note.trim().replace(/\r?\n/g, " / ")}`);
+  }
   if (meta.lineage) {
     out.push(
       `- **Lineage**: \`${meta.lineage.relation}\` from \`${meta.lineage.parent_id}\`${meta.lineage.role ? ` (${meta.lineage.role})` : ""}`,
@@ -344,6 +366,326 @@ export function mergeStarsJsonl(
     } else if (!local && remote) {
       if (!base || remote.starred_at > base.starred_at) merged.push(remote);
     }
+  }
+
+  return merged.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/**
+ * Normalize a single user tag: trim, strip leading `#`, collapse whitespace to `-`,
+ * lowercase, and cap length at 64 chars. Returns empty string if invalid/empty.
+ */
+export function normalizeTag(raw: string): string {
+  const cleaned = raw
+    .normalize("NFKC")
+    .trim()
+    .replace(/^#+/, "")
+    .replace(/\s+/g, "-")
+    .replace(/[,;]+/g, "")
+    .toLowerCase()
+    .replace(/^-+|-+$/g, "");
+  if (!cleaned) return "";
+  return Array.from(cleaned).slice(0, 64).join("");
+}
+
+/**
+ * Normalize, deduplicate, and lexicographically sort an array of tags.
+ */
+export function normalizeTags(tags: Iterable<string>): string[] {
+  const set = new Set<string>();
+  for (const raw of tags) {
+    const t = normalizeTag(raw);
+    if (t) set.add(t);
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
+}
+
+function normalizeAnnotationRecord(
+  rec: SessionAnnotationRecord,
+): SessionAnnotationRecord | null {
+  const title = rec.title?.trim() || undefined;
+  const note = rec.note?.trim() || undefined;
+  const tags = rec.tags ? normalizeTags(rec.tags) : [];
+  if (!title && !note && tags.length === 0) {
+    return null;
+  }
+  return {
+    id: rec.id,
+    ...(title ? { title } : {}),
+    ...(note ? { note } : {}),
+    ...(tags.length > 0 ? { tags } : {}),
+    updated_at: rec.updated_at,
+    ...(rec.title_updated_at ? { title_updated_at: rec.title_updated_at } : {}),
+    ...(rec.note_updated_at ? { note_updated_at: rec.note_updated_at } : {}),
+    ...(rec.tags_updated_at ? { tags_updated_at: rec.tags_updated_at } : {}),
+  };
+}
+
+/**
+ * Parse `annotations.jsonl` into validated SessionAnnotationRecord entries
+ * (deduplicated by `id`, keeping the latest `updated_at`). Malformed lines are skipped.
+ */
+export function parseAnnotationsJsonl(
+  content: string,
+): SessionAnnotationRecord[] {
+  const byId = new Map<string, SessionAnnotationRecord>();
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    try {
+      const parsed = SessionAnnotationRecordSchema.parse(JSON.parse(line));
+      const normalized = normalizeAnnotationRecord(parsed);
+      if (!normalized) continue;
+      const prev = byId.get(normalized.id);
+      if (!prev || normalized.updated_at >= prev.updated_at) {
+        byId.set(normalized.id, normalized);
+      }
+    } catch {
+      // Skip malformed line gracefully
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export function serializeAnnotationsJsonl(
+  records: SessionAnnotationRecord[],
+): string {
+  const byId = new Map<string, SessionAnnotationRecord>();
+  for (const rec of records) {
+    const normalized = normalizeAnnotationRecord(rec);
+    if (!normalized) continue;
+    const prev = byId.get(normalized.id);
+    if (!prev || normalized.updated_at >= prev.updated_at) {
+      byId.set(normalized.id, normalized);
+    }
+  }
+  const sorted = Array.from(byId.values()).sort((a, b) =>
+    a.id.localeCompare(b.id),
+  );
+  if (sorted.length === 0) return "";
+  return `${sorted.map((r) => JSON.stringify(r)).join("\n")}\n`;
+}
+
+function mergeScalarField(
+  baseVal: string | undefined,
+  localVal: string | undefined,
+  remoteVal: string | undefined,
+  localTs: string,
+  remoteTs: string,
+): { value: string | undefined; ts: string | undefined } {
+  const localChanged = localVal !== baseVal;
+  const remoteChanged = remoteVal !== baseVal;
+
+  if (!localChanged && !remoteChanged) {
+    const ts =
+      localTs && remoteTs
+        ? localTs >= remoteTs
+          ? localTs
+          : remoteTs
+        : localTs || remoteTs || undefined;
+    return { value: baseVal, ts };
+  }
+  if (localChanged && !remoteChanged) {
+    return { value: localVal, ts: localTs || undefined };
+  }
+  if (!localChanged && remoteChanged) {
+    return { value: remoteVal, ts: remoteTs || undefined };
+  }
+  // Both changed relative to base
+  if (localVal === remoteVal) {
+    const ts = localTs >= remoteTs ? localTs : remoteTs;
+    return { value: localVal, ts: ts || undefined };
+  }
+  if (localTs > remoteTs) {
+    return { value: localVal, ts: localTs };
+  }
+  if (remoteTs > localTs) {
+    return { value: remoteVal, ts: remoteTs };
+  }
+  // Deterministic tie-breaker when timestamps are identical
+  const l = localVal ?? "";
+  const r = remoteVal ?? "";
+  return l >= r
+    ? { value: localVal, ts: localTs || undefined }
+    : { value: remoteVal, ts: remoteTs || undefined };
+}
+
+function mergeTagLists(
+  baseTags: string[] | undefined,
+  localTags: string[] | undefined,
+  remoteTags: string[] | undefined,
+): string[] {
+  const baseSet = new Set(normalizeTags(baseTags ?? []));
+  const localSet = new Set(normalizeTags(localTags ?? []));
+  const remoteSet = new Set(normalizeTags(remoteTags ?? []));
+
+  const all = new Set<string>([...localSet, ...remoteSet]);
+  const out: string[] = [];
+  for (const tag of all) {
+    const inLocal = localSet.has(tag);
+    const inRemote = remoteSet.has(tag);
+    const inBase = baseSet.has(tag);
+    if (inLocal && inRemote) {
+      out.push(tag);
+    } else if (inLocal && !inRemote) {
+      // Keep if newly added locally (not removed remotely relative to base)
+      if (!inBase) out.push(tag);
+    } else if (!inLocal && inRemote) {
+      // Keep if newly added remotely (not removed locally relative to base)
+      if (!inBase) out.push(tag);
+    }
+  }
+  return out.sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Field-level 3-way semantic conflict merger for `annotations.jsonl`:
+ * - Disjoint edits (e.g. Device A renames title while Device B adds a note) both survive.
+ * - Tags perform a 3-way set merge (preserving additions from both sides while honoring
+ *   explicit removals relative to base).
+ * - Concurrent edits to the same scalar field resolve by per-field LWW timestamp.
+ * - Records whose merged title, note, and tags are all empty are pruned cleanly.
+ */
+export function mergeAnnotationsJsonl(
+  localText: string,
+  remoteText: string,
+  baseText = "",
+): SessionAnnotationRecord[] {
+  const baseMap = new Map(
+    parseAnnotationsJsonl(baseText).map((r) => [r.id, r]),
+  );
+  const localMap = new Map(
+    parseAnnotationsJsonl(localText).map((r) => [r.id, r]),
+  );
+  const remoteMap = new Map(
+    parseAnnotationsJsonl(remoteText).map((r) => [r.id, r]),
+  );
+
+  const allIds = new Set<string>([
+    ...localMap.keys(),
+    ...remoteMap.keys(),
+  ]);
+
+  const merged: SessionAnnotationRecord[] = [];
+  for (const id of allIds) {
+    const base = baseMap.get(id);
+    const local = localMap.get(id);
+    const remote = remoteMap.get(id);
+
+    if (local && !remote) {
+      if (!base) {
+        merged.push(local);
+        continue;
+      }
+      if (local.updated_at <= base.updated_at) {
+        continue; // Unchanged locally, explicitly cleared remotely
+      }
+      // Locally modified while remotely cleared: keep only fields changed locally after base
+      const keptTitle = local.title !== base.title ? local.title : undefined;
+      const keptNote = local.note !== base.note ? local.note : undefined;
+      const keptTags = mergeTagLists(base.tags, local.tags, []);
+      const partial = normalizeAnnotationRecord({
+        id,
+        ...(keptTitle ? { title: keptTitle } : {}),
+        ...(keptNote ? { note: keptNote } : {}),
+        ...(keptTags.length > 0 ? { tags: keptTags } : {}),
+        updated_at: local.updated_at,
+        ...(keptTitle && local.title_updated_at
+          ? { title_updated_at: local.title_updated_at }
+          : {}),
+        ...(keptNote && local.note_updated_at
+          ? { note_updated_at: local.note_updated_at }
+          : {}),
+        ...(keptTags.length > 0 && local.tags_updated_at
+          ? { tags_updated_at: local.tags_updated_at }
+          : {}),
+      });
+      if (partial) merged.push(partial);
+      continue;
+    }
+    if (!local && remote) {
+      if (!base) {
+        merged.push(remote);
+        continue;
+      }
+      if (remote.updated_at <= base.updated_at) {
+        continue; // Unchanged remotely, explicitly cleared locally
+      }
+      const keptTitle = remote.title !== base.title ? remote.title : undefined;
+      const keptNote = remote.note !== base.note ? remote.note : undefined;
+      const keptTags = mergeTagLists(base.tags, [], remote.tags);
+      const partial = normalizeAnnotationRecord({
+        id,
+        ...(keptTitle ? { title: keptTitle } : {}),
+        ...(keptNote ? { note: keptNote } : {}),
+        ...(keptTags.length > 0 ? { tags: keptTags } : {}),
+        updated_at: remote.updated_at,
+        ...(keptTitle && remote.title_updated_at
+          ? { title_updated_at: remote.title_updated_at }
+          : {}),
+        ...(keptNote && remote.note_updated_at
+          ? { note_updated_at: remote.note_updated_at }
+          : {}),
+        ...(keptTags.length > 0 && remote.tags_updated_at
+          ? { tags_updated_at: remote.tags_updated_at }
+          : {}),
+      });
+      if (partial) merged.push(partial);
+      continue;
+    }
+    if (!local || !remote) continue;
+
+    const localTitleTs = local.title_updated_at ?? local.updated_at;
+    const remoteTitleTs = remote.title_updated_at ?? remote.updated_at;
+    const titleMerged = mergeScalarField(
+      base?.title,
+      local.title,
+      remote.title,
+      localTitleTs,
+      remoteTitleTs,
+    );
+
+    const localNoteTs = local.note_updated_at ?? local.updated_at;
+    const remoteNoteTs = remote.note_updated_at ?? remote.updated_at;
+    const noteMerged = mergeScalarField(
+      base?.note,
+      local.note,
+      remote.note,
+      localNoteTs,
+      remoteNoteTs,
+    );
+
+    const tags = mergeTagLists(base?.tags, local.tags, remote.tags);
+    const localTagsTs = local.tags_updated_at ?? local.updated_at;
+    const remoteTagsTs = remote.tags_updated_at ?? remote.updated_at;
+    const tagsTs =
+      localTagsTs >= remoteTagsTs ? localTagsTs : remoteTagsTs;
+
+    const updatedAt = [
+      local.updated_at,
+      remote.updated_at,
+      titleMerged.ts ?? "",
+      noteMerged.ts ?? "",
+      tagsTs ?? "",
+    ].reduce((acc, v) => (v > acc ? v : acc), "");
+
+    const candidate = normalizeAnnotationRecord({
+      id,
+      ...(titleMerged.value ? { title: titleMerged.value } : {}),
+      ...(noteMerged.value ? { note: noteMerged.value } : {}),
+      ...(tags.length > 0 ? { tags } : {}),
+      updated_at: updatedAt || local.updated_at,
+      ...(titleMerged.ts && (titleMerged.value || base?.title)
+        ? { title_updated_at: titleMerged.ts }
+        : {}),
+      ...(noteMerged.ts && (noteMerged.value || base?.note)
+        ? { note_updated_at: noteMerged.ts }
+        : {}),
+      ...(tagsTs && (tags.length > 0 || (base?.tags?.length ?? 0) > 0)
+        ? { tags_updated_at: tagsTs }
+        : {}),
+    });
+    if (candidate) merged.push(candidate);
   }
 
   return merged.sort((a, b) => a.id.localeCompare(b.id));

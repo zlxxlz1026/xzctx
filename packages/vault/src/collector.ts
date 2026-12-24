@@ -25,9 +25,11 @@ import { getAdaptersByFilter } from "@xzctx/adapters";
 import {
   initVault,
   loadDeviceConfig,
+  loadProjectRoots,
   loadVaultConfig,
   loadWatermarks,
   resolveVaultDir,
+  saveProjectRoots,
   saveWatermarks,
   writeFileAtomic,
 } from "./config.js";
@@ -189,6 +191,15 @@ async function runCollectUnlocked(
     literals: vaultCfg.redact_literals,
   };
   const watermarks = opts.dryRun ? {} : loadWatermarks(vaultDir);
+  const projectRoots = opts.dryRun ? {} : loadProjectRoots(vaultDir);
+  let projectRootsChanged = false;
+  const recordProjectRoot = (projectId: string, repoRoot?: string): void => {
+    if (opts.dryRun || !repoRoot) return;
+    if (projectRoots[projectId] !== repoRoot) {
+      projectRoots[projectId] = repoRoot;
+      projectRootsChanged = true;
+    }
+  };
   const tombstones = fs.existsSync(vaultDir)
     ? loadTombstoneLookup(vaultDir)
     : buildTombstoneLookup([]);
@@ -489,6 +500,7 @@ async function runCollectUnlocked(
           item.raw.cwd_abs,
           deviceCfg.device_id,
         );
+        recordProjectRoot(proj.project_id, proj.repo_root);
         const resolvedLineage: SessionMeta["lineage"] = {
           parent_id: parentCanonicalId,
           root_id: parentKnown?.root_id ?? parentCanonicalId,
@@ -638,6 +650,7 @@ async function runCollectUnlocked(
           item.raw.cwd_abs,
           deviceCfg.device_id,
         );
+        recordProjectRoot(proj.project_id, proj.repo_root);
 
         // Ensure any discovered or previously vaulted children for this parent are referenced
         const existingRefIds = new Set(
@@ -810,6 +823,9 @@ async function runCollectUnlocked(
       }
     }
     saveWatermarks(vaultDir, watermarks);
+    if (projectRootsChanged) {
+      saveProjectRoots(vaultDir, projectRoots);
+    }
     rebuildManifest(vaultDir);
     saveHealthSnapshot(vaultDir, byAgent, alerts);
   }

@@ -231,6 +231,82 @@ export interface SyncStatus {
   last_error: string | null;
 }
 
+export interface TagStatsItem {
+  tag: string;
+  sessions: number;
+  main_sessions: number;
+}
+
+export interface SessionAnnotationRecord {
+  id: string;
+  title?: string;
+  note?: string;
+  tags?: string[];
+  updated_at: string;
+  title_updated_at?: string;
+  note_updated_at?: string;
+  tags_updated_at?: string;
+}
+
+export interface AnnotationUpdateResponse {
+  id: string;
+  title?: string;
+  original_title?: string;
+  custom_title?: string;
+  note?: string;
+  tags: string[];
+  annotation: SessionAnnotationRecord | null;
+  updated_at: string;
+}
+
+export type FileDriftStatus =
+  | "unchanged"
+  | "modified_committed"
+  | "modified_uncommitted"
+  | "modified_both"
+  | "deleted"
+  | "not_in_repo";
+
+export interface FileDriftEntry {
+  path: string;
+  status: FileDriftStatus;
+  commits_since?: number;
+  last_commit?: string;
+}
+
+export interface GitDriftReport {
+  checked: boolean;
+  repo_root?: string;
+  current_branch?: string;
+  current_commit?: string;
+  session_branch?: string;
+  session_commit?: string;
+  base_commit?: string;
+  branch_changed?: boolean;
+  stale_count: number;
+  unchanged_count: number;
+  files: FileDriftEntry[];
+  reason?: string;
+}
+
+export interface HandoffResponse {
+  id: string;
+  content: string;
+  filename: string;
+  format: "md" | "jsonl";
+  profile: string;
+  total_turns: number;
+  selected_turns: number[];
+  selected_events: number;
+  chars: number;
+  approx_tokens: number;
+  trimmed: boolean;
+  original_chars: number;
+  dropped_events: number;
+  trim_notes: string[];
+  git_drift?: GitDriftReport;
+}
+
 export interface StatsResponse {
   vault_dir: string;
   totals: {
@@ -248,6 +324,7 @@ export interface StatsResponse {
   };
   by_agent: AgentStatsItem[];
   by_project: ProjectStatsItem[];
+  by_tag: TagStatsItem[];
   months: string[];
   by_month: MonthStatsItem[];
   health: HealthSummary;
@@ -259,6 +336,9 @@ export interface SessionListItem extends ManifestEntry {
   subagent_count: number;
   starred: boolean;
   starred_at?: string;
+  note?: string;
+  custom_title?: string;
+  original_title?: string;
   snippets?: string[];
   score?: number;
 }
@@ -279,6 +359,8 @@ export interface SessionDetailResponse {
   profile: string;
   starred: boolean;
   starred_at?: string;
+  annotation: SessionAnnotationRecord | null;
+  original_title?: string;
   parent: ManifestEntry | null;
   children: ManifestEntry[];
 }

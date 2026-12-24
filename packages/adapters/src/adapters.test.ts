@@ -9,7 +9,10 @@ import {
   ClaudeCodeAdapter,
   CodexAdapter,
   CursorAdapter,
+  GeminiCliAdapter,
+  OpenCodeAdapter,
   PiAdapter,
+  createDefaultAdapters,
   isAbsoluteAnyPlatform,
   parseCursorEmbeddedTimestamp,
 } from "./index.js";
@@ -681,5 +684,618 @@ describe("@xzctx/adapters real-world edge-case fixtures", () => {
     assert.equal(active?.branch, undefined);
 
     fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("OpenCodeAdapter extracts v1 SQLite (with subagents, compaction, reasoning, unknown-part drift), v2 SQLite, and legacy storage", async () => {
+    assert.ok(
+      createDefaultAdapters().some((a) => a.agent === "opencode"),
+      "opencode must be registered in default adapters",
+    );
+
+    const tmp = makeTempDir("xzctx-opencode-");
+    const dataDir = path.join(tmp, ".local", "share", "opencode");
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    const dbPath = path.join(dataDir, "opencode.db");
+    const sqlite = (await import("node:sqlite")) as {
+      DatabaseSync: new (location: string) => {
+        exec(sql: string): void;
+        prepare(sql: string): { run(...params: unknown[]): void };
+        close(): void;
+      };
+    };
+    const db = new sqlite.DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, name TEXT);
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT,
+        title TEXT, directory TEXT, version TEXT, model TEXT, agent TEXT,
+        time_created INTEGER, time_updated INTEGER
+      );
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT
+      );
+      CREATE TABLE part (
+        id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT
+      );
+      CREATE TABLE session_v2 (
+        id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT,
+        title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER
+      );
+      CREATE TABLE session_message (
+        id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, data TEXT
+      );
+    `);
+
+    db.prepare(`INSERT INTO project VALUES (?, ?, ?)`).run(
+      "proj_1",
+      "/tmp/oc-project",
+      "oc-project",
+    );
+
+    const insSes = db.prepare(
+      `INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insSes.run(
+      "ses_oc_main",
+      "proj_1",
+      null,
+      "Fix SQLite reader",
+      null, // verify fallback to project.worktree!
+      "1.2.0",
+      JSON.stringify({ modelID: "claude-sonnet-4" }),
+      "build",
+      1787000000000,
+      1787000060000,
+    );
+    insSes.run(
+      "ses_oc_sub",
+      "proj_1",
+      "ses_oc_main",
+      "Explore schema",
+      "/tmp/oc-project",
+      "1.2.0",
+      null,
+      "explore",
+      1787000020000,
+      1787000030000,
+    );
+
+    const insMsg = db.prepare(`INSERT INTO message VALUES (?, ?, ?, ?)`);
+    insMsg.run(
+      "msg_1",
+      "ses_oc_main",
+      1787000001000,
+      JSON.stringify({ role: "user", time: { created: 1787000001000 } }),
+    );
+    insMsg.run(
+      "msg_2",
+      "ses_oc_main",
+      1787000005000,
+      JSON.stringify({
+        role: "assistant",
+        modelID: "claude-sonnet-4",
+        tokens: { input: 200, output: 80, reasoning: 20, cache: { read: 50, write: 10 } },
+      }),
+    );
+    insMsg.run(
+      "msg_sub_1",
+      "ses_oc_sub",
+      1787000021000,
+      JSON.stringify({ role: "user" }),
+    );
+    insMsg.run(
+      "msg_sub_2",
+      "ses_oc_sub",
+      1787000025000,
+      JSON.stringify({ role: "assistant", modelID: "claude-haiku-4" }),
+    );
+
+    const insPart = db.prepare(`INSERT INTO part VALUES (?, ?, ?, ?, ?)`);
+    insPart.run(
+      "prt_1",
+      "msg_1",
+      "ses_oc_main",
+      1787000001000,
+      JSON.stringify({ type: "text", text: "Check DB indexes" }),
+    );
+    insPart.run(
+      "prt_1_syn",
+      "msg_1",
+      "ses_oc_main",
+      1787000001001,
+      JSON.stringify({ type: "text", text: "injected noise", synthetic: true }),
+    );
+    insPart.run(
+      "prt_1_file",
+      "msg_1",
+      "ses_oc_main",
+      1787000001002,
+      JSON.stringify({
+        type: "file",
+        mime: "image/png",
+        filename: "diagram.png",
+        url: "data:image/png;base64,AAAA",
+      }),
+    );
+    insPart.run(
+      "prt_2_r",
+      "msg_2",
+      "ses_oc_main",
+      1787000005000,
+      JSON.stringify({ type: "reasoning", text: "Need to inspect indexes." }),
+    );
+    insPart.run(
+      "prt_2_t1",
+      "msg_2",
+      "ses_oc_main",
+      1787000006000,
+      JSON.stringify({
+        type: "tool",
+        tool: "bash",
+        callID: "call_bash_1",
+        state: {
+          status: "error",
+          input: { command: "sqlite3 test.db" },
+          error: "database is locked",
+        },
+      }),
+    );
+    insPart.run(
+      "prt_2_task",
+      "msg_2",
+      "ses_oc_main",
+      1787000010000,
+      JSON.stringify({
+        type: "tool",
+        tool: "task",
+        callID: "call_task_1",
+        state: {
+          status: "completed",
+          input: { subagent_type: "explore", description: "Check schema" },
+          output: "Schema verified.",
+          metadata: { sessionId: "ses_oc_sub" },
+        },
+      }),
+    );
+    insPart.run(
+      "prt_2_cmp",
+      "msg_2",
+      "ses_oc_main",
+      1787000012000,
+      JSON.stringify({ type: "compaction", text: "Compacted earlier turns" }),
+    );
+    insPart.run(
+      "prt_2_step",
+      "msg_2",
+      "ses_oc_main",
+      1787000013000,
+      JSON.stringify({ type: "step-finish" }),
+    );
+    insPart.run(
+      "prt_2_unk",
+      "msg_2",
+      "ses_oc_main",
+      1787000014000,
+      JSON.stringify({ type: "future_widget_block", payload: 123 }),
+    );
+    insPart.run(
+      "prt_2_txt",
+      "msg_2",
+      "ses_oc_main",
+      1787000015000,
+      JSON.stringify({ type: "text", text: "All indexes checked." }),
+    );
+    insPart.run(
+      "prt_sub_1",
+      "msg_sub_1",
+      "ses_oc_sub",
+      1787000021000,
+      JSON.stringify({ type: "text", text: "Inspect schema tables" }),
+    );
+    insPart.run(
+      "prt_sub_2",
+      "msg_sub_2",
+      "ses_oc_sub",
+      1787000025000,
+      JSON.stringify({ type: "text", text: "Found 4 tables." }),
+    );
+
+    // v2 session inside same DB
+    db.prepare(`INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
+      "ses_oc_v2",
+      "proj_1",
+      null,
+      "OpenCode v2 preview",
+      "/tmp/oc-v2",
+      1787000100000,
+      1787000120000,
+    );
+    const insM2 = db.prepare(
+      `INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    insM2.run(
+      "m2_1",
+      "ses_oc_v2",
+      1,
+      "user",
+      1787000101000,
+      JSON.stringify({ text: "Run build" }),
+    );
+    insM2.run(
+      "m2_sw",
+      "ses_oc_v2",
+      2,
+      "agent-switched",
+      1787000102000,
+      JSON.stringify({ from: "plan", to: "build" }),
+    );
+    insM2.run(
+      "m2_2",
+      "ses_oc_v2",
+      3,
+      "shell",
+      1787000105000,
+      JSON.stringify({ role: "shell", command: "npm run build", output: "ok", exitCode: 0 }),
+    );
+    insM2.run(
+      "m2_3",
+      "ses_oc_v2",
+      4,
+      "assistant",
+      1787000110000,
+      JSON.stringify({
+        role: "assistant",
+        modelID: "gpt-5",
+        state: {
+          content: [
+            { type: "reasoning", text: "Build succeeded." },
+            { type: "text", text: "Build is green." },
+          ],
+        },
+      }),
+    );
+    insM2.run(
+      "m2_idle",
+      "ses_oc_v2",
+      5,
+      "idle",
+      1787000115000,
+      JSON.stringify({ idle_outcome: "succeeded" }),
+    );
+    db.close();
+
+    // Channel-named SQLite DB alongside opencode.db (e.g. opencode-beta.db)
+    const betaDb = new sqlite.DatabaseSync(path.join(dataDir, "opencode-beta.db"));
+    betaDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+    `);
+    betaDb.prepare(`INSERT INTO session VALUES (?, ?, ?, ?, ?)`).run(
+      "ses_oc_beta",
+      "Beta Channel Session",
+      "/tmp/oc-beta",
+      1787000200000,
+      1787000210000,
+    );
+    betaDb.prepare(`INSERT INTO message VALUES (?, ?, ?, ?)`).run(
+      "mb_1",
+      "ses_oc_beta",
+      1787000201000,
+      JSON.stringify({ role: "user" }),
+    );
+    betaDb.prepare(`INSERT INTO part VALUES (?, ?, ?, ?, ?)`).run(
+      "pb_sub",
+      "mb_1",
+      "ses_oc_beta",
+      1787000201000,
+      JSON.stringify({ type: "subtask", sessionId: "ses_beta_child", description: "Check beta" }),
+    );
+    betaDb.prepare(`INSERT INTO part VALUES (?, ?, ?, ?, ?)`).run(
+      "pb_txt",
+      "mb_1",
+      "ses_oc_beta",
+      1787000201001,
+      JSON.stringify({ type: "text", text: "Run beta check" }),
+    );
+    betaDb.close();
+
+    // Legacy file storage session (different ID so it is discovered alongside SQLite)
+    const legSesDir = path.join(dataDir, "storage", "session", "proj_legacy");
+    const legMsgDir = path.join(dataDir, "storage", "message", "ses_oc_legacy");
+    const legPartDir = path.join(dataDir, "storage", "part", "msg_leg_1");
+    fs.mkdirSync(legSesDir, { recursive: true });
+    fs.mkdirSync(legMsgDir, { recursive: true });
+    fs.mkdirSync(legPartDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legSesDir, "ses_oc_legacy.json"),
+      JSON.stringify({
+        id: "ses_oc_legacy",
+        title: "Legacy OpenCode JSON",
+        directory: "/tmp/oc-legacy",
+        time: { created: 1786900000000, updated: 1786900010000 },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(legMsgDir, "msg_leg_1.json"),
+      JSON.stringify({ id: "msg_leg_1", role: "user", time: { created: 1786900001000 } }),
+    );
+    fs.writeFileSync(
+      path.join(legPartDir, "prt_leg_1.json"),
+      JSON.stringify({ id: "prt_leg_1", type: "text", text: "Legacy prompt" }),
+    );
+
+    const prevData = process.env.OPENCODE_DATA;
+    const prevXdg = process.env.XDG_DATA_HOME;
+    delete process.env.OPENCODE_DATA;
+    delete process.env.XDG_DATA_HOME;
+    try {
+      const adapter = new OpenCodeAdapter();
+      adapter.open();
+      try {
+        const refs = [];
+        for await (const r of adapter.discover({ homeDir: tmp })) refs.push(r);
+        assert.equal(refs.length, 5);
+
+        const mainRef = refs.find((r) => r.native_id === "ses_oc_main")!;
+        assert.equal(mainRef.mtime_ms, 1787000060000);
+        assert.ok(mainRef.fingerprint?.startsWith("v1:"));
+        const mainRaw = await adapter.extract(mainRef);
+        assert.ok(mainRaw);
+        assert.equal(mainRaw.cwd_abs, "/tmp/oc-project");
+        assert.equal(mainRaw.title, "Fix SQLite reader");
+        assert.equal(mainRaw.tokens_in, 260);
+        assert.equal(mainRaw.tokens_out, 100);
+        const userEv = mainRaw.events.find((e) => e.type === "user");
+        assert.ok(userEv && userEv.type === "user");
+        assert.equal(userEv.text, "Check DB indexes"); // synthetic part dropped!
+        assert.equal(userEv.attachments?.[0]?.name, "diagram.png");
+        assert.ok(mainRaw.events.some((e) => e.type === "thinking"));
+        const errRes = mainRaw.events.find(
+          (e) => e.type === "tool_result" && e.call_id === "call_bash_1",
+        );
+        assert.ok(errRes && errRes.type === "tool_result" && !errRes.ok);
+        const subRef = mainRaw.events.find((e) => e.type === "subagent_ref");
+        assert.ok(subRef && subRef.type === "subagent_ref");
+        assert.equal(subRef.child_native_id, "ses_oc_sub");
+        assert.equal(subRef.role, "explore");
+        assert.ok(
+          mainRaw.events.some((e) => e.type === "checkpoint" && e.kind === "compaction"),
+        );
+        assert.deepEqual(mainRaw.diagnostics?.unknown_block_types, {
+          future_widget_block: 1,
+        });
+
+        const subRefItem = refs.find((r) => r.native_id === "ses_oc_sub")!;
+        assert.equal(subRefItem.parent_native_id, "ses_oc_main");
+        const subRaw = await adapter.extract(subRefItem);
+        assert.equal(subRaw?.lineage?.parent_native_id, "ses_oc_main");
+        assert.equal(subRaw?.lineage?.role, "explore");
+
+        const v2Raw = await adapter.extract(
+          refs.find((r) => r.native_id === "ses_oc_v2")!,
+        );
+        assert.ok(v2Raw);
+        assert.equal(v2Raw.model, "gpt-5");
+        assert.ok(v2Raw.events.some((e) => e.type === "user" && e.text === "Run build"));
+        assert.ok(v2Raw.events.some((e) => e.type === "tool_call" && e.name === "bash"));
+        assert.ok(
+          v2Raw.events.some(
+            (e) => e.type === "assistant" && e.text === "Build is green.",
+          ),
+        );
+        // `idle` and `agent-switched` must NOT trigger false-positive unknown_record_types drift alerts
+        assert.deepEqual(v2Raw.diagnostics?.unknown_record_types, {});
+
+        // Channel DB (opencode-beta.db) discovered & user event emitted before subtask on same user message
+        const betaRaw = await adapter.extract(
+          refs.find((r) => r.native_id === "ses_oc_beta")!,
+        );
+        assert.ok(betaRaw);
+        assert.equal(betaRaw.events[0]?.type, "user");
+        assert.equal(betaRaw.events[1]?.type, "subagent_ref");
+
+        const legRaw = await adapter.extract(
+          refs.find((r) => r.native_id === "ses_oc_legacy")!,
+        );
+        assert.ok(legRaw);
+        assert.equal(legRaw.title, "Legacy OpenCode JSON");
+        assert.equal(
+          legRaw.events[0]?.type === "user" && legRaw.events[0].text,
+          "Legacy prompt",
+        );
+      } finally {
+        adapter.close();
+      }
+    } finally {
+      if (prevData !== undefined) process.env.OPENCODE_DATA = prevData;
+      if (prevXdg !== undefined) process.env.XDG_DATA_HOME = prevXdg;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("GeminiCliAdapter extracts JSON & JSONL sessions (including $set, $rewindTo -> alt, thoughts, toolCalls, projects.json & .project_root)", async () => {
+    assert.ok(
+      createDefaultAdapters().some((a) => a.agent === "gemini-cli"),
+      "gemini-cli must be registered in default adapters",
+    );
+
+    const tmp = makeTempDir("xzctx-gemini-");
+    const geminiDir = path.join(tmp, ".gemini");
+    const projSlugDir = path.join(geminiDir, "tmp", "my-web-app");
+    const projHashDir = path.join(geminiDir, "tmp", "proj-with-marker");
+    fs.mkdirSync(path.join(projSlugDir, "chats"), { recursive: true });
+    fs.mkdirSync(path.join(projHashDir, "chats"), { recursive: true });
+
+    // projects.json mapping for slug resolution
+    fs.writeFileSync(
+      path.join(geminiDir, "projects.json"),
+      JSON.stringify({ projects: { "/tmp/real-web-app": "my-web-app" } }),
+    );
+    // .project_root marker for second project
+    fs.writeFileSync(
+      path.join(projHashDir, ".project_root"),
+      "/tmp/marker-app\n",
+    );
+
+    // Monolithic .json session + duplicate .jsonl (jsonl must win dedup!)
+    const jsonlLines = [
+      JSON.stringify({
+        type: "session_metadata",
+        sessionId: "gem-ses-1",
+        startTime: "2026-12-23T11:00:00Z",
+        lastUpdated: "2026-12-23T11:05:00Z",
+      }),
+      JSON.stringify({
+        id: "m1",
+        type: "user",
+        timestamp: "2026-12-23T11:00:01Z",
+        content: [{ text: "Inspect server.ts" }],
+      }),
+      JSON.stringify({
+        id: "m2",
+        type: "gemini",
+        timestamp: "2026-12-23T11:00:05Z",
+        model: "gemini-2.5-pro",
+        thoughts: [{ subject: "Plan", description: "Read server.ts first" }],
+        toolCalls: [
+          {
+            id: "tc_1",
+            name: "run_shell_command",
+            args: { command: "npm test" },
+            // Deliberately omit `status` to verify functionResponse.response.error detection
+            result: [{ functionResponse: { response: { error: "Test failed" } } }],
+          },
+        ],
+        content: "Initial failed attempt.",
+        tokens: { input: 300, cached: 50, output: 90, thoughts: 30 },
+      }),
+      // Rewind to m2 (Gemini CLI exclusive boundary: drops m2 and everything after -> branch="alt")
+      JSON.stringify({ $rewindTo: "m2" }),
+      JSON.stringify({
+        id: "m3",
+        type: "gemini",
+        timestamp: "2026-12-23T11:01:00Z",
+        model: "gemini-2.5-pro",
+        content: "Draft answer.",
+      }),
+      JSON.stringify({
+        $patch: { id: "m3", content: "Fixed and passing." },
+      }),
+      JSON.stringify({
+        id: "m4",
+        type: "info",
+        timestamp: "2026-12-23T11:02:00Z",
+        content: "Chat history compressed to save context.",
+      }),
+      JSON.stringify({
+        id: "m5",
+        type: "future_gemini_event",
+        timestamp: "2026-12-23T11:03:00Z",
+        content: "unknown",
+      }),
+      JSON.stringify({
+        $set: { summary: "Updated summary via $set", lastUpdated: "2026-12-23T11:06:00Z" },
+      }),
+    ].join("\n") + "\n";
+
+    fs.writeFileSync(
+      path.join(projSlugDir, "chats", "session-2026-12-23T11-00-gem1.jsonl"),
+      jsonlLines,
+    );
+    fs.writeFileSync(
+      path.join(projSlugDir, "chats", "session-2026-12-23T11-00-gem1.json"),
+      JSON.stringify({ sessionId: "gem-ses-1", messages: [] }),
+    );
+    // Unrecognized extension for probeUnrecognizedFiles
+    fs.writeFileSync(
+      path.join(projSlugDir, "chats", "session-2026-12-23T12-00-bin.pb"),
+      "binary",
+    );
+
+    // Legacy monolithic .json session in second project
+    fs.writeFileSync(
+      path.join(projHashDir, "chats", "session-2026-12-23T09-00-gem2.json"),
+      JSON.stringify({
+        sessionId: "gem-ses-2",
+        startTime: "2026-12-23T09:00:00Z",
+        lastUpdated: "2026-12-23T09:01:00Z",
+        messages: [
+          {
+            id: "u1",
+            type: "user",
+            timestamp: "2026-12-23T09:00:01Z",
+            displayContent: [{ text: "Clean prompt display" }],
+            content: "raw content with attachment",
+          },
+          {
+            id: "g1",
+            type: "gemini",
+            timestamp: "2026-12-23T09:00:10Z",
+            model: "gemini-2.5-flash",
+            content: "Done.",
+          },
+        ],
+      }),
+    );
+
+    const prevGemHome = process.env.GEMINI_CLI_HOME;
+    delete process.env.GEMINI_CLI_HOME;
+    try {
+      const adapter = new GeminiCliAdapter();
+      const refs = [];
+      for await (const r of adapter.discover({ homeDir: tmp })) refs.push(r);
+      assert.equal(refs.length, 2);
+
+      const unrecognized = await adapter.probeUnrecognizedFiles({ homeDir: tmp });
+      assert.equal(unrecognized.length, 1);
+      assert.ok(unrecognized[0]!.endsWith(".pb"));
+
+      const ref1 = refs.find((r) => r.native_id === "gem-ses-1")!;
+      assert.ok(ref1.source_path.endsWith(".jsonl"));
+      const raw1 = await adapter.extract(ref1);
+      assert.ok(raw1);
+      assert.equal(raw1.cwd_abs, "/tmp/real-web-app");
+      assert.equal(raw1.model, "gemini-2.5-pro");
+      assert.equal(raw1.summary, "Updated summary via $set");
+      assert.equal(raw1.tokens_in, 350);
+      assert.equal(raw1.tokens_out, 120);
+      // m1 must stay active while m2 (the $rewindTo target) is marked branch="alt"
+      const firstUser = raw1.events.find((e) => e.type === "user" && e.text === "Inspect server.ts");
+      assert.equal(firstUser?.branch, undefined);
+
+      const rewoundAssistant = raw1.events.find(
+        (e) => e.type === "assistant" && e.text === "Initial failed attempt.",
+      );
+      assert.equal(rewoundAssistant?.branch, "alt");
+      const activeAssistant = raw1.events.find(
+        (e) => e.type === "assistant" && e.text === "Fixed and passing.",
+      );
+      assert.equal(activeAssistant?.branch, undefined);
+      const errRes = raw1.events.find(
+        (e) => e.type === "tool_result" && e.call_id === "tc_1",
+      );
+      assert.ok(errRes && errRes.type === "tool_result" && !errRes.ok);
+      assert.ok(errRes.text?.includes("Test failed"));
+      assert.ok(
+        raw1.events.some((e) => e.type === "checkpoint" && e.kind === "compaction"),
+      );
+      assert.deepEqual(raw1.diagnostics?.unknown_record_types, {
+        future_gemini_event: 1,
+      });
+
+      const ref2 = refs.find((r) => r.native_id === "gem-ses-2")!;
+      const raw2 = await adapter.extract(ref2);
+      assert.ok(raw2);
+      assert.equal(raw2.cwd_abs, "/tmp/marker-app");
+      assert.equal(
+        raw2.events[0]?.type === "user" && raw2.events[0].text,
+        "Clean prompt display",
+      );
+    } finally {
+      if (prevGemHome !== undefined) process.env.GEMINI_CLI_HOME = prevGemHome;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

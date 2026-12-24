@@ -5,11 +5,12 @@ import {
   FileCode2,
   FileText,
   Image as ImageIcon,
+  Scissors,
   SquareSlash,
 } from "lucide-react";
 import type { UserEvent } from "../../lib/types";
 import { formatBytes, formatShortTime } from "../../lib/format";
-import { SelectableEvent } from "./SelectionSeam";
+import { SelectableEvent, useSelectionSeam } from "./SelectionSeam";
 import { MarkdownContent } from "./MarkdownContent";
 
 export interface UserCardProps {
@@ -32,6 +33,7 @@ export const UserCard: React.FC<UserCardProps> = React.memo(
         event.text.split("\n").length > CLAMP_LINE_THRESHOLD);
 
     const [expanded, setExpanded] = useState(false);
+    const seam = useSelectionSeam();
 
     if (isInterrupt) {
       return (
@@ -65,6 +67,19 @@ export const UserCard: React.FC<UserCardProps> = React.memo(
           <div className="user-card-head">
             <span className="user-card-role">You</span>
             <span className="user-card-meta">
+              {seam.mode === "none" &&
+                seam.startSelectionWithTurn &&
+                turnIndex > 0 && (
+                  <button
+                    type="button"
+                    className="turn-quick-select-btn"
+                    onClick={() => seam.startSelectionWithTurn?.(turnIndex)}
+                    title="Select turns starting here to copy or save handoff (v)"
+                  >
+                    <Scissors size={11} />
+                    <span>Select</span>
+                  </button>
+                )}
               {turnIndex > 0 && <span>#{turnIndex}</span>}
               {event.ts && <span>{formatShortTime(event.ts)}</span>}
             </span>

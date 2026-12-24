@@ -12,12 +12,18 @@ import type {
 import {
   VaultLockError,
   auditVault,
+  buildSessionHandoff,
+  checkGitDriftForSession,
   collectSessions,
   deleteSession,
   findSessions,
+  getAnnotationsPath,
   getManifestPath,
   getVaultLockPath,
   initVault,
+  listVaultTags,
+  loadAnnotations,
+  loadProjectRoots,
   loadStars,
   loadTombstones,
   parseSinceToIso,
@@ -27,6 +33,7 @@ import {
   starSession,
   syncVault,
   unstarSession,
+  updateSessionAnnotation,
   withVaultLock,
 } from "./index.js";
 
@@ -1276,6 +1283,305 @@ describe("@xzctx/vault end-to-end collect, search, and 2-device Git sync", () =>
       (err: unknown) => err instanceof VaultLockError,
     );
     fs.unlinkSync(lockPath);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("persists custom titles, notes, and tags in annotations.jsonl (surviving collect --force), supports tag filter & search, and 3-way merges across 2-device Git sync", async () => {
+    const tmp = makeTempDir("xzctx-ann-sync-");
+    const bareRemote = path.join(tmp, "remote.git");
+    const vaultA = path.join(tmp, "vault-a");
+    const vaultB = path.join(tmp, "vault-b");
+    execFileSync("git", ["init", "--bare", "-b", "main", bareRemote]);
+    initVault({ vaultDir: vaultA, device: "mac-a", remote: bareRemote });
+    configureGitUser(vaultA);
+
+    const adapter = makeMockAdapter([
+      {
+        ref: { agent: "claude-code", native_id: "ann-1", source_path: "/mock/ann-1.jsonl", mtime_ms: 1000, size_bytes: 500 },
+        raw: {
+          agent: "claude-code",
+          native_id: "ann-1",
+          created_at: "2026-12-23T10:00:00Z",
+          updated_at: "2026-12-23T10:01:00Z",
+          title: "Original Native Title",
+          events: [
+            { type: "user", text: "Fix token refresh deadlock" },
+            { type: "assistant", text: "Added single-flight mutex." },
+          ],
+        },
+      },
+      {
+        ref: { agent: "codex", native_id: "ann-2", source_path: "/mock/ann-2.jsonl", mtime_ms: 2000, size_bytes: 500 },
+        raw: {
+          agent: "codex",
+          native_id: "ann-2",
+          created_at: "2026-12-23T11:00:00Z",
+          updated_at: "2026-12-23T11:01:00Z",
+          title: "Unrelated UI tweak",
+          events: [
+            { type: "user", text: "Adjust button spacing" },
+            { type: "assistant", text: "Adjusted." },
+          ],
+        },
+      },
+    ]);
+
+    await collectSessions({ vaultDir: vaultA, adapters: [adapter] });
+    const s1 = resolveSessionById(vaultA, "ann-1");
+    const s2 = resolveSessionById(vaultA, "ann-2");
+
+    // Set base annotation on Device A & push
+    const annRes = updateSessionAnnotation(vaultA, s1.entry.id, {
+      title: "Base Custom Title",
+      note: "Initial investigation",
+      tags: ["auth", "wip"],
+    });
+    assert.equal(annRes.effective_title, "Base Custom Title");
+    assert.deepEqual(annRes.effective_tags, ["auth", "wip"]);
+    assert.ok(fs.existsSync(getAnnotationsPath(vaultA)));
+
+    // Verify collect --force NEVER overwrites annotations.jsonl
+    const rawFileBefore = fs.readFileSync(s1.abs_path, "utf8");
+    await collectSessions({ vaultDir: vaultA, adapters: [adapter], force: true });
+    assert.equal(fs.readFileSync(s1.abs_path, "utf8"), rawFileBefore);
+    assert.equal(loadAnnotations(vaultA).length, 1);
+
+    // Search finds by custom title, note, and filters by tag
+    const byTag = await findSessions(vaultA, { tag: "auth" });
+    assert.equal(byTag.length, 1);
+    assert.equal(byTag[0]!.entry.id, s1.entry.id);
+    assert.equal(byTag[0]!.entry.title, "Base Custom Title");
+    assert.equal(byTag[0]!.note, "Initial investigation");
+
+    const byNote = await findSessions(vaultA, { query: "investigation" });
+    assert.equal(byNote.length, 1);
+    assert.equal(byNote[0]!.entry.id, s1.entry.id);
+    assert.ok(byNote[0]!.snippets.some((sn) => sn.includes("[note]")));
+
+    const tagStats = listVaultTags(vaultA);
+    assert.deepEqual(
+      tagStats.map((t) => [t.tag, t.sessions]),
+      [
+        ["auth", 1],
+        ["wip", 1],
+      ],
+    );
+
+    syncVault({ vaultDir: vaultA });
+
+    // Clone Device B
+    execFileSync("git", ["clone", bareRemote, vaultB]);
+    initVault({ vaultDir: vaultB, device: "linux-b", initGit: false });
+    configureGitUser(vaultB);
+    rebuildManifest(vaultB);
+
+    // Concurrent divergent edits on the SAME session:
+    // Device A renames title & removes `wip` & adds `v2`
+    updateSessionAnnotation(vaultA, s1.entry.id, {
+      title: "OAuth Single-Flight Mutex",
+      addTags: ["v2"],
+      removeTags: ["wip"],
+    });
+    syncVault({ vaultDir: vaultA });
+
+    // Device B (offline) edits note & adds `reviewed` + annotates s2
+    updateSessionAnnotation(vaultB, s1.entry.id, {
+      note: "Shipped in v0.2, zero deadlocks",
+      addTags: ["reviewed"],
+    });
+    updateSessionAnnotation(vaultB, s2.entry.id, { tags: ["ui"] });
+
+    // Device B syncs -> auto-resolves annotations.jsonl via field-level 3-way merge!
+    const syncB = syncVault({ vaultDir: vaultB });
+    assert.equal(syncB.pulled, true);
+    assert.equal(syncB.pushed, true);
+    assert.ok(syncB.conflicts_auto_merged.includes("annotations.jsonl"));
+
+    const mergedS1 = loadAnnotations(vaultB).find((a) => a.id === s1.entry.id);
+    assert.ok(mergedS1);
+    assert.equal(mergedS1.title, "OAuth Single-Flight Mutex");
+    assert.equal(mergedS1.note, "Shipped in v0.2, zero deadlocks");
+    assert.deepEqual(mergedS1.tags, ["auth", "reviewed", "v2"]);
+
+    // Deleting s2 on Device B cleans up its annotation too!
+    deleteSession(vaultB, s2.entry.id);
+    assert.equal(
+      loadAnnotations(vaultB).some((a) => a.id === s2.entry.id),
+      false,
+    );
+
+    // Clearing title while note/tags remain must preserve title_updated_at so later note edits
+    // don't overwrite a newer concurrent remote title edit during 3-way merge
+    const cleared = updateSessionAnnotation(vaultB, s1.entry.id, { title: null });
+    assert.ok(cleared.annotation);
+    assert.equal(cleared.annotation.title, undefined);
+    assert.ok(
+      cleared.annotation.title_updated_at,
+      "clearing title while record remains must preserve title_updated_at",
+    );
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("checks Git drift for touched repo files and builds sliced, budget-trimmed agent handoffs", async () => {
+    const tmp = makeTempDir("xzctx-handoff-");
+    const repoDir = path.join(tmp, "repo");
+    const vaultDir = path.join(tmp, "vault");
+    fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
+    execFileSync("git", ["init", "-b", "main", repoDir]);
+    configureGitUser(repoDir);
+
+    fs.writeFileSync(path.join(repoDir, "src", "clean.ts"), "export const a = 1;\n");
+    fs.writeFileSync(path.join(repoDir, "src", "committed.ts"), "export const b = 1;\n");
+    fs.writeFileSync(path.join(repoDir, "src", "dirty.ts"), "export const c = 1;\n");
+    fs.writeFileSync(path.join(repoDir, "src", "gone.ts"), "export const d = 1;\n");
+    execFileSync("git", ["add", "."], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: repoDir });
+    const baseSha = execFileSync("git", ["rev-parse", "--short=8", "HEAD"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+
+    initVault({ vaultDir, device: "mac-a", initGit: false });
+
+    const adapter = makeMockAdapter([
+      {
+        ref: { agent: "codex", native_id: "hf-1", source_path: "/mock/hf-1.jsonl", mtime_ms: 1000, size_bytes: 1200 },
+        raw: {
+          agent: "codex",
+          native_id: "hf-1",
+          model: "gpt-5",
+          cwd_abs: repoDir,
+          git_branch: "main",
+          git_commit: baseSha,
+          created_at: "2026-12-23T10:00:00Z",
+          updated_at: "2026-12-23T10:10:00Z",
+          title: "Refactor auth modules",
+          events: [
+            { type: "user", ts: "2026-12-23T10:00:01Z", text: "Turn 1: check clean.ts" },
+            { type: "tool_call", ts: "2026-12-23T10:00:02Z", call_id: "c1", name: "read_file", args: { path: path.join(repoDir, "src", "clean.ts") } },
+            { type: "tool_result", ts: "2026-12-23T10:00:03Z", call_id: "c1", ok: true, text: "export const a = 1;" },
+            { type: "assistant", ts: "2026-12-23T10:00:05Z", text: "clean.ts looks good." },
+            { type: "user", ts: "2026-12-23T10:02:00Z", text: "Turn 2: inspect committed, dirty, and gone files" },
+            { type: "thinking", ts: "2026-12-23T10:02:01Z", text: "Deep thinking " + "detail ".repeat(150) },
+            { type: "tool_call", ts: "2026-12-23T10:02:02Z", call_id: "c2", name: "edit_file", args: { path: path.join(repoDir, "src", "committed.ts"), old_string: "1", new_string: "2" } },
+            { type: "tool_call", ts: "2026-12-23T10:02:03Z", call_id: "c3", name: "edit_file", args: { path: path.join(repoDir, "src", "dirty.ts"), old_string: "1", new_string: "2" } },
+            { type: "tool_call", ts: "2026-12-23T10:02:04Z", call_id: "c4", name: "edit_file", args: { path: path.join(repoDir, "src", "gone.ts"), old_string: "1", new_string: "2" } },
+            { type: "assistant", ts: "2026-12-23T10:02:10Z", text: "Updated all three files cleanly." },
+            { type: "user", ts: "2026-12-23T10:05:00Z", text: "Turn 3: verify everything" },
+            { type: "assistant", ts: "2026-12-23T10:05:10Z", text: "Verified!" },
+          ],
+        },
+      },
+    ]);
+
+    await collectSessions({ vaultDir, adapters: [adapter] });
+    const s = resolveSessionById(vaultDir, "hf-1");
+
+    // Collector must have recorded repoRoot in .local/project-roots.json automatically!
+    const roots = loadProjectRoots(vaultDir);
+    assert.equal(
+      fs.realpathSync(roots[s.entry.project_id]!),
+      fs.realpathSync(repoDir),
+    );
+
+    // Now mutate repo AFTER session: commit change to committed.ts, dirty edit to dirty.ts, delete gone.ts
+    fs.writeFileSync(path.join(repoDir, "src", "committed.ts"), "export const b = 99;\n");
+    execFileSync("git", ["add", "src/committed.ts"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "later commit touching committed.ts"], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "src", "dirty.ts"), "export const c = 42;\n");
+    fs.unlinkSync(path.join(repoDir, "src", "gone.ts"));
+
+    // Direct git drift check finds all 4 states without needing explicit repoDir!
+    const drift = checkGitDriftForSession(vaultDir, s.session);
+    assert.equal(drift.checked, true);
+    assert.equal(drift.unchanged_count, 1);
+    assert.equal(drift.stale_count, 3);
+    const byPath = new Map(drift.files.map((f) => [f.path, f.status]));
+    assert.equal(byPath.get("src/clean.ts"), "unchanged");
+    assert.equal(byPath.get("src/committed.ts"), "modified_committed");
+    assert.equal(byPath.get("src/dirty.ts"), "modified_uncommitted");
+    assert.equal(byPath.get("src/gone.ts"), "deleted");
+
+    // Add annotation and build sliced handoff (turns 2-3) with git check + budget trim
+    updateSessionAnnotation(vaultDir, s.entry.id, {
+      title: "Auth Refactor Handoff",
+      note: "Check dirty.ts before continuing",
+      tags: ["handoff", "auth"],
+    });
+
+    const handoffMd = buildSessionHandoff(vaultDir, s.entry.id, {
+      turns: "2-3",
+      format: "md",
+      checkGit: true,
+      maxChars: 1400,
+    });
+    assert.equal(handoffMd.total_turns, 3);
+    assert.deepEqual(handoffMd.selected_turns, [2, 3]);
+    assert.equal(handoffMd.trimmed, true);
+    assert.ok(
+      handoffMd.chars <= 1400,
+      `Expected <= 1400 chars, got ${handoffMd.chars}`,
+    );
+    assert.ok(handoffMd.content.includes("Auth Refactor Handoff"));
+    assert.ok(handoffMd.content.includes("Turns 2-3 (2/3 turns"));
+    assert.ok(handoffMd.content.includes("### Turn 2 · User"));
+    assert.ok(handoffMd.content.includes("Check dirty.ts before continuing"));
+    assert.ok(handoffMd.content.includes("src/committed.ts"));
+    assert.ok(!handoffMd.content.includes("src/clean.ts")); // turn 1 excluded!
+
+    // Very tight budget (maxChars: 450) must still be respected cleanly!
+    const tinyHandoff = buildSessionHandoff(vaultDir, s.entry.id, {
+      turns: "2-3",
+      format: "md",
+      checkGit: true,
+      maxChars: 450,
+    });
+    assert.equal(tinyHandoff.trimmed, true);
+    assert.ok(
+      tinyHandoff.chars <= 450,
+      `Expected <= 450 chars, got ${tinyHandoff.chars}`,
+    );
+
+    // Branch switch / rollback drift detection: switching back to an earlier commit where file differs
+    // MUST report modified_committed (NOT unchanged)!
+    execFileSync("git", ["checkout", "--", "src/dirty.ts", "src/gone.ts"], { cwd: repoDir });
+    const laterSha = execFileSync("git", ["rev-parse", "--short=8", "HEAD"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+    execFileSync("git", ["checkout", "-q", baseSha], { cwd: repoDir });
+    const rolledBackSession = {
+      ...s.session,
+      meta: { ...s.session.meta, git_commit: laterSha, files_touched: ["src/committed.ts", "src/clean.ts"] },
+    };
+    const rollbackDrift = checkGitDriftForSession(vaultDir, rolledBackSession);
+    assert.equal(rollbackDrift.checked, true);
+    const rbByPath = new Map(rollbackDrift.files.map((f) => [f.path, f.status]));
+    assert.equal(rbByPath.get("src/committed.ts"), "modified_committed");
+    assert.equal(rbByPath.get("src/clean.ts"), "unchanged");
+
+    // Pre-push / vault audit must also catch secrets pasted into annotations.jsonl!
+    updateSessionAnnotation(vaultDir, s.entry.id, {
+      note: "Leaked key sk-ant-api03-1234567890ABCDEFGHIJKLMNOPQRSTUVWX",
+    });
+    const annAudit = auditVault({ vaultDir });
+    assert.ok(
+      annAudit.findings.some((f) => f.rel_path === "annotations.jsonl" && f.severity === "high"),
+      "auditVault must scan annotations.jsonl for leaked secrets",
+    );
+    updateSessionAnnotation(vaultDir, s.entry.id, {
+      note: "Check dirty.ts before continuing",
+    });
+
+    // JSONL handoff produces valid Canonical JSONL v1
+    const handoffJsonl = buildSessionHandoff(vaultDir, s.entry.id, {
+      turns: "1,3",
+      format: "jsonl",
+    });
+    assert.equal(handoffJsonl.selected_turns.length, 2);
+    assert.ok(handoffJsonl.content.includes(`"title":"Auth Refactor Handoff"`));
 
     fs.rmSync(tmp, { recursive: true, force: true });
   });

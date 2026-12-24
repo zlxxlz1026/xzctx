@@ -240,6 +240,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     </span>
                   </div>
                   <div className="session-row-title">{title}</div>
+                  {item.tags && item.tags.length > 0 && (
+                    <div className="palette-item-tags">
+                      {item.tags.slice(0, 4).map((t) => (
+                        <span key={t} className="row-tag-chip">
+                          #{t}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   {query.trim() && item.snippets && item.snippets[0] && (
                     <div className="session-snippet">
                       {highlightQueryParts(item.snippets[0], query).map(

@@ -18,6 +18,7 @@ import {
 } from "./config.js";
 import { withVaultLockSync } from "./lock.js";
 import { rebuildManifest, resolveManifestEntryById } from "./manifest.js";
+import { removeAnnotationIds } from "./annotations.js";
 import { removeStarIds } from "./stars.js";
 
 export function loadTombstones(vaultDir: string): TombstoneRecord[] {
@@ -275,9 +276,10 @@ function deleteSessionUnlocked(
     }
   }
 
-  // Step 3: Remove deleted IDs from stars.jsonl
+  // Step 3: Remove deleted IDs from stars.jsonl and annotations.jsonl
   const deletedIds = new Set(newTombstones.map((t) => t.id));
   removeStarIds(vaultDir, deletedIds);
+  removeAnnotationIds(vaultDir, deletedIds);
 
   // Step 4: Clean matching entries from .local/watermarks.json
   const watermarks = loadWatermarks(vaultDir);
@@ -412,6 +414,7 @@ function restoreSessionUnlocked(
 export interface ReconcileTombstonesResult {
   removed_paths: string[];
   removed_stars: number;
+  removed_annotations: number;
   pruned_watermarks: number;
 }
 
@@ -480,6 +483,8 @@ export function reconcileTombstones(
 
   const removedStars =
     tombstones.ids.size > 0 ? removeStarIds(vaultDir, tombstones.ids) : 0;
+  const removedAnnotations =
+    tombstones.ids.size > 0 ? removeAnnotationIds(vaultDir, tombstones.ids) : 0;
 
   const watermarks = loadWatermarks(vaultDir);
   let prunedWatermarks = 0;
@@ -501,6 +506,7 @@ export function reconcileTombstones(
   return {
     removed_paths: removedPaths,
     removed_stars: removedStars,
+    removed_annotations: removedAnnotations,
     pruned_watermarks: prunedWatermarks,
   };
 }

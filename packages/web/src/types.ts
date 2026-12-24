@@ -2,7 +2,9 @@ import type http from "node:http";
 import type {
   CanonicalEvent,
   DriftAlert,
+  GitDriftReport,
   ManifestEntry,
+  SessionAnnotationRecord,
   SessionMeta,
   TombstoneRecord,
 } from "@xzctx/contract";
@@ -10,6 +12,7 @@ import type {
   AgentHealthState,
   CollectOptions,
   CollectReport,
+  TagStatsItem,
 } from "@xzctx/vault";
 
 export interface WebServerOptions {
@@ -110,6 +113,7 @@ export interface StatsResponse {
   };
   by_agent: AgentStatsItem[];
   by_project: ProjectStatsItem[];
+  by_tag: TagStatsItem[];
   months: string[];
   by_month: MonthStatsItem[];
   health: HealthSummary;
@@ -121,6 +125,9 @@ export interface SessionListItem extends ManifestEntry {
   subagent_count: number;
   starred: boolean;
   starred_at?: string;
+  note?: string;
+  custom_title?: string;
+  original_title?: string;
   snippets?: string[];
   score?: number;
 }
@@ -141,8 +148,39 @@ export interface SessionDetailResponse {
   profile: string;
   starred: boolean;
   starred_at?: string;
+  annotation: SessionAnnotationRecord | null;
+  original_title?: string;
   parent: ManifestEntry | null;
   children: ManifestEntry[];
+}
+
+export interface AnnotationUpdateResponse {
+  id: string;
+  title?: string;
+  original_title?: string;
+  custom_title?: string;
+  note?: string;
+  tags: string[];
+  annotation: SessionAnnotationRecord | null;
+  updated_at: string;
+}
+
+export interface HandoffResponse {
+  id: string;
+  content: string;
+  filename: string;
+  format: "md" | "jsonl";
+  profile: string;
+  total_turns: number;
+  selected_turns: number[];
+  selected_events: number;
+  chars: number;
+  approx_tokens: number;
+  trimmed: boolean;
+  original_chars: number;
+  dropped_events: number;
+  trim_notes: string[];
+  git_drift?: GitDriftReport;
 }
 
 export interface StarToggleResponse {

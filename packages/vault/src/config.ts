@@ -66,6 +66,14 @@ export function getStarsPath(vaultDir: string): string {
   return path.join(vaultDir, "stars.jsonl");
 }
 
+export function getAnnotationsPath(vaultDir: string): string {
+  return path.join(vaultDir, "annotations.jsonl");
+}
+
+export function getProjectRootsPath(vaultDir: string): string {
+  return path.join(getLocalDir(vaultDir), "project-roots.json");
+}
+
 export function writeFileAtomic(filePath: string, content: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -214,4 +222,28 @@ export function loadWatermarks(vaultDir: string): WatermarkStore {
 
 export function saveWatermarks(vaultDir: string, store: WatermarkStore): void {
   writeFileAtomic(getWatermarksPath(vaultDir), `${JSON.stringify(store, null, 2)}\n`);
+}
+
+export type ProjectRootMap = Record<string, string>;
+
+export function loadProjectRoots(vaultDir: string): ProjectRootMap {
+  const p = getProjectRootsPath(vaultDir);
+  if (!fs.existsSync(p)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const out: ProjectRootMap = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "string" && v.trim()) out[k] = v;
+      }
+      return out;
+    }
+  } catch {
+    // ignore malformed local cache
+  }
+  return {};
+}
+
+export function saveProjectRoots(vaultDir: string, map: ProjectRootMap): void {
+  writeFileAtomic(getProjectRootsPath(vaultDir), `${JSON.stringify(map, null, 2)}\n`);
 }

@@ -94,6 +94,17 @@
   --star-border: rgba(194, 120, 3, 0.34);
   --star-ink: #92400e;
 
+  /* Segment Selection & Archival Curation Accents (Light) */
+  --select-tint: rgba(180, 83, 9, 0.055);
+  --select-tint-strong: rgba(180, 83, 9, 0.11);
+  --select-border: rgba(180, 83, 9, 0.32);
+  --dock-bg: rgba(252, 251, 248, 0.92);
+  --tag-bg: rgba(28, 25, 23, 0.055);
+  --tag-border: rgba(28, 25, 23, 0.12);
+  --tag-ink: #44403c;
+  --note-bg: #f6f2e8;
+  --note-border: rgba(180, 83, 9, 0.36);
+
   /* Semantic Status & Diff */
   --status-ok: #15803d;
   --status-ok-bg: rgba(21, 128, 61, 0.1);
@@ -110,7 +121,7 @@
   --diff-hunk-bg: rgba(28, 25, 23, 0.045);
   --diff-hunk-ink: #57534e;
 
-  /* 6-Agent Mineral Palette (Light) */
+  /* 8-Agent Mineral Palette (Light) */
   --agent-codex: #1f7a5c;
   --agent-codex-bg: rgba(31, 122, 92, 0.1);
   --agent-claude-code: #c25934;
@@ -119,6 +130,10 @@
   --agent-cursor-bg: rgba(71, 85, 105, 0.11);
   --agent-antigravity: #2563eb;
   --agent-antigravity-bg: rgba(37, 99, 235, 0.1);
+  --agent-opencode: #0d9488;
+  --agent-opencode-bg: rgba(13, 148, 136, 0.1);
+  --agent-gemini-cli: #7c3aed;
+  --agent-gemini-cli-bg: rgba(124, 58, 237, 0.1);
   --agent-pi: #b4690e;
   --agent-pi-bg: rgba(180, 105, 14, 0.11);
   --agent-xzcode: #9d2a4a;
@@ -191,6 +206,17 @@
   --star-border: rgba(229, 162, 60, 0.38);
   --star-ink: #f5c97a;
 
+  /* Segment Selection & Archival Curation Accents (Dark) */
+  --select-tint: rgba(229, 162, 60, 0.08);
+  --select-tint-strong: rgba(229, 162, 60, 0.15);
+  --select-border: rgba(229, 162, 60, 0.36);
+  --dock-bg: rgba(24, 26, 30, 0.92);
+  --tag-bg: rgba(255, 255, 255, 0.07);
+  --tag-border: rgba(255, 255, 255, 0.13);
+  --tag-ink: #c8c3ba;
+  --note-bg: #1c1d21;
+  --note-border: rgba(229, 162, 60, 0.42);
+
   /* Semantic Status & Diff */
   --status-ok: #34d399;
   --status-ok-bg: rgba(52, 211, 153, 0.13);
@@ -207,7 +233,7 @@
   --diff-hunk-bg: rgba(255, 255, 255, 0.05);
   --diff-hunk-ink: #a6a198;
 
-  /* 6-Agent Mineral Palette (Dark) */
+  /* 8-Agent Mineral Palette (Dark) */
   --agent-codex: #4cc39a;
   --agent-codex-bg: rgba(76, 195, 154, 0.14);
   --agent-claude-code: #e58460;
@@ -216,6 +242,10 @@
   --agent-cursor-bg: rgba(148, 163, 184, 0.15);
   --agent-antigravity: #60a5fa;
   --agent-antigravity-bg: rgba(96, 165, 250, 0.14);
+  --agent-opencode: #2dd4bf;
+  --agent-opencode-bg: rgba(45, 212, 191, 0.14);
+  --agent-gemini-cli: #a78bfa;
+  --agent-gemini-cli-bg: rgba(167, 139, 250, 0.15);
   --agent-pi: #e5a23c;
   --agent-pi-bg: rgba(229, 162, 60, 0.15);
   --agent-xzcode: #e06b8c;

@@ -49,6 +49,20 @@ const AGENT_REGISTRY: Record<string, AgentMeta> = {
     colorVar: "var(--agent-xzcode)",
     pillBgVar: "var(--agent-xzcode-bg)",
   },
+  opencode: {
+    id: "opencode",
+    label: "OpenCode",
+    shortTag: "OC",
+    colorVar: "var(--agent-opencode)",
+    pillBgVar: "var(--agent-opencode-bg)",
+  },
+  "gemini-cli": {
+    id: "gemini-cli",
+    label: "Gemini CLI",
+    shortTag: "GEM",
+    colorVar: "var(--agent-gemini-cli)",
+    pillBgVar: "var(--agent-gemini-cli-bg)",
+  },
 };
 
 export const KNOWN_AGENT_ORDER = [
@@ -56,6 +70,8 @@ export const KNOWN_AGENT_ORDER = [
   "claude-code",
   "cursor",
   "antigravity",
+  "opencode",
+  "gemini-cli",
   "pi",
   "xzcode",
 ] as const;

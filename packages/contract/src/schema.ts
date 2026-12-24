@@ -253,6 +253,20 @@ export const StarRecordSchema = z.object({
 });
 export type StarRecord = z.infer<typeof StarRecordSchema>;
 
+export const SessionAnnotationRecordSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1).optional(),
+  note: z.string().min(1).optional(),
+  tags: z.array(z.string().min(1)).optional(),
+  updated_at: z.string().min(1),
+  title_updated_at: z.string().min(1).optional(),
+  note_updated_at: z.string().min(1).optional(),
+  tags_updated_at: z.string().min(1).optional(),
+});
+export type SessionAnnotationRecord = z.infer<
+  typeof SessionAnnotationRecordSchema
+>;
+
 export interface CanonicalSession {
   meta: SessionMeta;
   events: CanonicalEvent[];

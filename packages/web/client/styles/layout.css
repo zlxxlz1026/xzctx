@@ -204,12 +204,14 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 6px 0 28px;
+  padding: 8px 0 26px;
   border-radius: var(--radius-md);
+  transition: padding-left 180ms var(--ease-out), background 160ms ease,
+    border-color 160ms ease;
 }
 
 .turn-group + .turn-group {
-  padding-top: 8px;
+  padding-top: 10px;
 }
 
 .turn-group.turn-highlight-pulse {
@@ -222,34 +224,75 @@
   padding: 4px 0 18px;
 }
 
-/* Zero-footprint seam wrapper in Phase 1; expands cleanly when Phase 2 activates range mode */
+/* Zero-footprint seam wrapper in reading mode; opens a single unified margin rail in selection mode */
 .event-node {
   position: relative;
+  transition: opacity 150ms ease;
 }
 
-.selection-active .event-node,
+.conversation-stream.selection-active {
+  padding-bottom: 96px;
+}
+
 .selection-active .turn-group {
-  padding-left: 28px;
+  padding: 12px 14px 22px 42px;
+  margin-left: -14px;
+  margin-right: -14px;
+  border: 1px solid transparent;
 }
 
-.event-node[data-selected="true"]::before,
-.turn-group[data-selected="true"]::before {
+.selection-active .turn-group:hover {
+  background: var(--bg-hover);
+}
+
+.selection-active .turn-group[data-selected="true"] {
+  background: var(--select-tint);
+  border-color: var(--select-border);
+}
+
+.selection-active .turn-group[data-selected="partial"] {
+  background: var(--select-tint);
+  border-color: var(--border-subtle);
+}
+
+.selection-active .turn-group[data-selected="true"]::before,
+.selection-active .turn-group[data-selected="partial"]::before {
   content: "";
   position: absolute;
   left: 0;
-  top: 2px;
-  bottom: 2px;
+  top: 6px;
+  bottom: 6px;
   width: 3px;
   border-radius: 2px;
   background: var(--accent-focus);
 }
 
-.event-gutter {
+.selection-active .turn-group[data-selected="partial"]::before {
+  opacity: 0.55;
+}
+
+.selection-active .turn-group[data-selected="partial"] .event-node:not([data-selected="true"]):not([data-selected="partial"]) {
+  opacity: 0.45;
+}
+
+.turn-gutter {
   position: absolute;
-  left: 0;
-  top: 4px;
-  width: 22px;
+  left: 12px;
+  top: 26px;
+  width: 20px;
   display: flex;
   align-items: center;
   justify-content: center;
+  z-index: 3;
+}
+
+.event-gutter {
+  position: absolute;
+  left: -28px;
+  top: 4px;
+  width: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2;
 }

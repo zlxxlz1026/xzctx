@@ -3,10 +3,16 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import {
+  normalizeTags,
   parseCanonicalJsonl,
   type CanonicalSession,
   type ManifestEntry,
 } from "@xzctx/contract";
+import {
+  applyAnnotationToEntry,
+  loadAnnotationMap,
+  mergeEffectiveTags,
+} from "./annotations.js";
 import { getSessionsDir } from "./config.js";
 import { readManifest, resolveManifestEntryById } from "./manifest.js";
 import { loadStarMap } from "./stars.js";
@@ -16,6 +22,7 @@ export interface FindOptions {
   agent?: string;
   project?: string;
   device?: string;
+  tag?: string;
   since?: string;
   includeSubagents?: boolean;
   starred?: boolean;
@@ -37,6 +44,9 @@ export interface SearchHit {
   matches?: SearchHitMatch[];
   starred: boolean;
   starred_at?: string;
+  note?: string;
+  custom_title?: string;
+  original_title?: string;
 }
 
 let cachedHasRg: boolean | undefined;
@@ -389,6 +399,7 @@ export async function findSessions(
 ): Promise<SearchHit[]> {
   const manifest = readManifest(vaultDir, true);
   const starMap = loadStarMap(vaultDir);
+  const annotationMap = loadAnnotationMap(vaultDir);
   const agentSet = opts.agent
     ? new Set(
         opts.agent
@@ -397,6 +408,9 @@ export async function findSessions(
           .filter(Boolean),
       )
     : undefined;
+  const requiredTags = opts.tag
+    ? normalizeTags(opts.tag.split(","))
+    : [];
   const projectSub = opts.project?.trim().toLowerCase();
   const deviceSub = opts.device?.trim().toLowerCase();
   const sinceIso = opts.since ? parseSinceToIso(opts.since) : undefined;
@@ -408,6 +422,12 @@ export async function findSessions(
     if (projectSub && !e.project_id.toLowerCase().includes(projectSub)) return false;
     if (deviceSub && !e.device.toLowerCase().includes(deviceSub)) return false;
     if (sinceIso && e.updated_at < sinceIso) return false;
+    if (requiredTags.length > 0) {
+      const effectiveTags = new Set(
+        mergeEffectiveTags(e.tags, annotationMap.get(e.id)?.tags),
+      );
+      if (!requiredTags.every((t) => effectiveTags.has(t))) return false;
+    }
     return true;
   });
 
@@ -422,8 +442,10 @@ export async function findSessions(
               b.updated_at.localeCompare(a.updated_at),
           )
         : candidates;
-    return ordered.slice(0, limit).map((entry) => {
-      const star = starMap.get(entry.id);
+    return ordered.slice(0, limit).map((rawEntry) => {
+      const star = starMap.get(rawEntry.id);
+      const ann = annotationMap.get(rawEntry.id);
+      const entry = applyAnnotationToEntry(rawEntry, ann);
       return {
         entry,
         abs_path: path.join(vaultDir, entry.rel_path),
@@ -431,6 +453,9 @@ export async function findSessions(
         snippets: [],
         starred: Boolean(star),
         ...(star ? { starred_at: star.starred_at } : {}),
+        ...(ann?.note ? { note: ann.note } : {}),
+        ...(ann?.title ? { custom_title: ann.title } : {}),
+        ...(ann?.title && rawEntry.title ? { original_title: rawEntry.title } : {}),
       };
     });
   }
@@ -448,13 +473,17 @@ export async function findSessions(
   const contentHits = await searchContentFiles(vaultDir, candidateFiles, terms);
 
   const hits: SearchHit[] = [];
-  for (const entry of candidates) {
+  for (const rawEntry of candidates) {
+    const ann = annotationMap.get(rawEntry.id);
+    const entry = applyAnnotationToEntry(rawEntry, ann);
     const absPath = path.join(vaultDir, entry.rel_path);
     const metaHaystack = [
       entry.id,
       entry.native_id,
       entry.title ?? "",
+      rawEntry.title ?? "",
       entry.summary ?? "",
+      ann?.note ?? "",
       entry.project_id,
       ...(entry.files_touched ?? []),
       ...(entry.tags ?? []),
@@ -466,6 +495,12 @@ export async function findSessions(
     const titleBoost = entry.title
       ? terms.filter((t) => entry.title!.toLowerCase().includes(t)).length * 5
       : 0;
+    const tagBoost = entry.tags?.length
+      ? terms.filter((t) => entry.tags!.some((tag) => tag.includes(t))).length * 4
+      : 0;
+    const noteBoost = ann?.note
+      ? terms.filter((t) => ann.note!.toLowerCase().includes(t)).length * 3
+      : 0;
     const contentHit = contentHits.get(absPath);
 
     if (!metaAllMatch && !contentHit) continue;
@@ -473,17 +508,30 @@ export async function findSessions(
     const score =
       (metaAllMatch ? 10 : 0) +
       titleBoost +
+      tagBoost +
+      noteBoost +
       Math.min(20, contentHit?.count ?? 0);
 
     const star = starMap.get(entry.id);
+    const extraSnippets: string[] = [];
+    if (
+      ann?.note &&
+      terms.some((t) => ann.note!.toLowerCase().includes(t))
+    ) {
+      extraSnippets.push(`[note] ${ann.note.replace(/\s+/g, " ").slice(0, 140)}`);
+    }
+
     hits.push({
       entry,
       abs_path: absPath,
       score,
-      snippets: contentHit?.snippets ?? [],
+      snippets: [...extraSnippets, ...(contentHit?.snippets ?? [])].slice(0, 3),
       ...(contentHit?.matches ? { matches: contentHit.matches } : {}),
       starred: Boolean(star),
       ...(star ? { starred_at: star.starred_at } : {}),
+      ...(ann?.note ? { note: ann.note } : {}),
+      ...(ann?.title ? { custom_title: ann.title } : {}),
+      ...(ann?.title && rawEntry.title ? { original_title: rawEntry.title } : {}),
     });
   }
 

@@ -1,6 +1,9 @@
 import type {
+  AnnotationUpdateResponse,
   CollectReport,
   DeleteSessionResponse,
+  GitDriftReport,
+  HandoffResponse,
   SessionDetailResponse,
   SessionListResponse,
   StarToggleResponse,
@@ -43,6 +46,7 @@ export interface SessionQueryParams {
   q?: string;
   agent?: string[];
   project?: string;
+  tag?: string;
   month?: string;
   includeSubagents?: boolean;
   starred?: boolean;
@@ -65,6 +69,7 @@ export function fetchSessions(
     sp.set("agent", params.agent.join(","));
   }
   if (params.project) sp.set("project", params.project);
+  if (params.tag) sp.set("tag", params.tag);
   if (params.month) sp.set("month", params.month);
   sp.set("includeSubagents", params.includeSubagents ? "true" : "false");
   if (params.starred) sp.set("starred", "true");
@@ -103,6 +108,36 @@ export function patchCachedSessionStar(
         starred,
         ...(starred && starredAt ? { starred_at: starredAt } : { starred_at: undefined }),
       });
+    }
+  }
+}
+
+export function patchCachedSessionAnnotation(
+  res: AnnotationUpdateResponse,
+): void {
+  for (const [key, val] of sessionCache.entries()) {
+    if (val.meta.id === res.id) {
+      const nextTags = res.tags.length > 0 ? res.tags : undefined;
+      sessionCache.set(key, {
+        ...val,
+        meta: {
+          ...val.meta,
+          title: res.title,
+          tags: nextTags,
+        },
+        entry: {
+          ...val.entry,
+          title: res.title,
+          tags: nextTags,
+        },
+        annotation: res.annotation,
+        ...(res.original_title ? { original_title: res.original_title } : {}),
+      });
+    }
+  }
+  for (const key of exportCache.keys()) {
+    if (key.startsWith(`${res.id}::`)) {
+      exportCache.delete(key);
     }
   }
 }
@@ -234,6 +269,70 @@ export async function deleteSessionById(
   return fetchJson<DeleteSessionResponse>(
     `/api/sessions/${encodeURIComponent(id)}`,
     { method: "DELETE" },
+  );
+}
+
+export interface SessionAnnotationPatchPayload {
+  title?: string | null;
+  note?: string | null;
+  tags?: string[];
+  add_tags?: string[];
+  remove_tags?: string[];
+}
+
+export async function updateSessionAnnotation(
+  id: string,
+  patch: SessionAnnotationPatchPayload,
+): Promise<AnnotationUpdateResponse> {
+  return fetchJson<AnnotationUpdateResponse>(
+    `/api/sessions/${encodeURIComponent(id)}/annotation`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export interface HandoffRequestPayload {
+  eids?: string[];
+  turns?: string;
+  profile?: string;
+  format?: "md" | "jsonl";
+  max_chars?: number;
+  max_tokens?: number;
+  check_git?: boolean;
+}
+
+export async function requestSessionHandoff(
+  id: string,
+  payload: HandoffRequestPayload,
+  signal?: AbortSignal,
+): Promise<HandoffResponse> {
+  return fetchJson<HandoffResponse>(
+    `/api/sessions/${encodeURIComponent(id)}/handoff`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    },
+  );
+}
+
+export async function fetchSessionGitDrift(
+  id: string,
+  opts?: { eids?: string[]; turns?: string; signal?: AbortSignal },
+): Promise<GitDriftReport> {
+  const sp = new URLSearchParams();
+  if (opts?.turns) sp.set("turns", opts.turns);
+  if (opts?.eids && opts.eids.length > 0 && opts.eids.length <= 80) {
+    sp.set("eids", opts.eids.join(","));
+  }
+  const qs = sp.toString();
+  return fetchJson<GitDriftReport>(
+    `/api/sessions/${encodeURIComponent(id)}/git-drift${qs ? `?${qs}` : ""}`,
+    { signal: opts?.signal },
   );
 }
 

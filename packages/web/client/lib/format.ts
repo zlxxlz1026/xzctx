@@ -81,6 +81,28 @@ export function formatCount(
   return `${n.toLocaleString()} ${n === 1 ? singular : plural}`;
 }
 
+export function formatTurnRanges(turns: number[]): string {
+  const sorted = Array.from(
+    new Set(turns.filter((n) => Number.isInteger(n) && n >= 0)),
+  ).sort((a, b) => a - b);
+  if (sorted.length === 0) return "";
+  const ranges: string[] = [];
+  let start = sorted[0]!;
+  let prev = start;
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i]!;
+    if (cur === prev + 1) {
+      prev = cur;
+    } else {
+      ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
+      start = cur;
+      prev = cur;
+    }
+  }
+  ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
+  return ranges.join(", ");
+}
+
 export function formatBytes(bytes: number | undefined): string {
   if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return "0 B";
   if (bytes < 1024) return `${Math.round(bytes)} B`;

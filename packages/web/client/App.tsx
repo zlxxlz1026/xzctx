@@ -3,11 +3,13 @@ import {
   AlertTriangle,
   Archive,
   ArrowUpLeft,
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
   GitBranch,
   GitFork,
+  Minus,
   RefreshCw,
   X,
 } from "lucide-react";
@@ -28,18 +30,23 @@ import {
   fetchSessions,
   fetchStats,
   getCachedSession,
+  patchCachedSessionAnnotation,
   patchCachedSessionStar,
   readUrlState,
+  requestSessionHandoff,
   setSessionStarred,
   triggerCollect,
+  updateSessionAnnotation,
   writeUrlState,
+  type SessionAnnotationPatchPayload,
 } from "./lib/api";
-import { buildConversationModel } from "./lib/conversation";
+import { buildConversationModel, type TurnGroup } from "./lib/conversation";
 import {
   formatCount,
   formatProjectName,
   formatSessionTitle,
   formatTimeSpan,
+  formatTurnRanges,
 } from "./lib/format";
 import { useTheme } from "./hooks/useTheme";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -49,6 +56,12 @@ import {
   type SortByMode,
 } from "./components/Sidebar";
 import { SessionHeader } from "./components/SessionHeader";
+import {
+  EditableHeroTitle,
+  SessionCurationBar,
+} from "./components/SessionCurationBar";
+import { SelectionDock } from "./components/SelectionDock";
+import { HandoffModal } from "./components/HandoffModal";
 import {
   DeleteConfirmModal,
   type DeleteTargetInfo,
@@ -60,6 +73,10 @@ import {
 import { CommandPalette } from "./components/CommandPalette";
 import { ToastStack, type ToastMessage } from "./components/Toast";
 import { ConversationStream } from "./components/conversation/ConversationStream";
+import {
+  SelectionSeamContext,
+  type SelectionSeamValue,
+} from "./components/conversation/SelectionSeam";
 
 const PAGE_LIMIT = 50;
 
@@ -91,6 +108,7 @@ export const App: React.FC = () => {
   const [selectedAgents, setSelectedAgents] = useState<string[]>([]);
   const [starredOnly, setStarredOnly] = useState(false);
   const [selectedProject, setSelectedProject] = useState("");
+  const [selectedTag, setSelectedTag] = useState("");
   const [selectedMonth, setSelectedMonth] = useState("");
   const [includeSubagents, setIncludeSubagents] = useState(false);
   const [groupBy, setGroupBy] = useState<GroupByMode>("date");
@@ -135,6 +153,20 @@ export const App: React.FC = () => {
   const [copiedPath, setCopiedPath] = useState(false);
   const [copyingMd, setCopyingMd] = useState(false);
   const [copiedMd, setCopiedMd] = useState(false);
+  const [savingAnnotation, setSavingAnnotation] = useState(false);
+  const [editTitleNonce, setEditTitleNonce] = useState(0);
+
+  // Phase-2 Conversation Segment Selection & Handoff state
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedEids, setSelectedEids] = useState<Set<string>>(
+    () => new Set<string>(),
+  );
+  const [anchorTurnIndex, setAnchorTurnIndex] = useState<number | null>(null);
+  const [budgetTokens, setBudgetTokens] = useState<number | null>(null);
+  const [handoffModalOpen, setHandoffModalOpen] = useState(false);
+  const [copyingHandoff, setCopyingHandoff] = useState(false);
+  const [copiedHandoff, setCopiedHandoff] = useState(false);
+
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [driftExpanded, setDriftExpanded] = useState(false);
   const [dismissedAlertStamp, setDismissedAlertStamp] = useState<string | null>(
@@ -142,9 +174,11 @@ export const App: React.FC = () => {
   );
 
   // Refresh nonces: refreshNonce reloads everything (after Sync/Collect);
-  // metaNonce silently refreshes stats & pinned starred section (after Star/Delete)
+  // metaNonce silently refreshes stats & pinned starred section (after Star/Delete);
+  // listNonce refreshes sidebar query results without flashing the open transcript
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [metaNonce, setMetaNonce] = useState(0);
+  const [listNonce, setListNonce] = useState(0);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const canvasScrollRef = useRef<HTMLDivElement | null>(null);
@@ -240,6 +274,7 @@ export const App: React.FC = () => {
         agent: selectedAgents,
         starred: starredOnly || undefined,
         project: selectedProject || undefined,
+        tag: selectedTag || undefined,
         month: selectedMonth || undefined,
         includeSubagents,
         sort: sortBy === "turns" ? "turns" : undefined,
@@ -271,10 +306,12 @@ export const App: React.FC = () => {
     selectedAgents,
     starredOnly,
     selectedProject,
+    selectedTag,
     selectedMonth,
     includeSubagents,
     sortBy,
     refreshNonce,
+    listNonce,
     pushToast,
   ]);
 
@@ -289,6 +326,7 @@ export const App: React.FC = () => {
         starred: true,
         agent: selectedAgents,
         project: selectedProject || undefined,
+        tag: selectedTag || undefined,
         month: selectedMonth || undefined,
         includeSubagents,
         sort: sortBy === "turns" ? "turns" : "recent",
@@ -305,6 +343,7 @@ export const App: React.FC = () => {
   }, [
     selectedAgents,
     selectedProject,
+    selectedTag,
     selectedMonth,
     includeSubagents,
     sortBy,
@@ -421,6 +460,71 @@ export const App: React.FC = () => {
     [sessionDetail],
   );
 
+  // Reset segment selection cleanly when switching sessions or profiles
+  useEffect(() => {
+    setSelectionMode(false);
+    setSelectedEids(new Set<string>());
+    setAnchorTurnIndex(null);
+    setHandoffModalOpen(false);
+    setCopiedHandoff(false);
+  }, [activeSessionId, profile]);
+
+  // Compute live selected turn count, whole-turn spec & estimated token count for SelectionDock / HandoffModal
+  const selectionSummary = useMemo(() => {
+    if (!sessionDetail || selectedEids.size === 0) {
+      return {
+        turnCount: 0,
+        eventCount: 0,
+        approxTokens: 0,
+        orderedEids: [] as string[],
+        wholeTurnSpec: null as string | null,
+      };
+    }
+    let turnCount = 0;
+    let hasPartialTurn = false;
+    const wholeTurnIndices: number[] = [];
+    for (const t of conversationModel.turns) {
+      const matched = t.allEids.filter((id) => selectedEids.has(id)).length;
+      if (matched === 0) continue;
+      turnCount += 1;
+      if (matched === t.allEids.length) {
+        wholeTurnIndices.push(t.turnIndex);
+      } else {
+        hasPartialTurn = true;
+      }
+    }
+    let chars = 0;
+    const orderedEids: string[] = [];
+    for (const ev of sessionDetail.events) {
+      if (!selectedEids.has(ev.eid)) continue;
+      orderedEids.push(ev.eid);
+      if ("text" in ev && typeof ev.text === "string") chars += ev.text.length + 24;
+      else if (ev.type === "tool_call") {
+        chars +=
+          ev.name.length +
+          (ev.target?.length ?? 0) +
+          (ev.args ? JSON.stringify(ev.args).length : 0) +
+          24;
+      } else if (ev.type === "subagent_ref") {
+        chars += (ev.summary?.length ?? 0) + (ev.prompt_brief?.length ?? 0) + 40;
+      }
+    }
+    const rawTokens = Math.max(1, Math.ceil((chars + 180) / 4));
+    const approxTokens =
+      budgetTokens && rawTokens > budgetTokens ? budgetTokens : rawTokens;
+    const wholeTurnSpec =
+      !hasPartialTurn && wholeTurnIndices.length > 0
+        ? formatTurnRanges(wholeTurnIndices).replace(/,\s+/g, ",")
+        : null;
+    return {
+      turnCount,
+      eventCount: orderedEids.length,
+      approxTokens,
+      orderedEids,
+      wholeTurnSpec,
+    };
+  }, [sessionDetail, conversationModel.turns, selectedEids, budgetTokens]);
+
   // Handlers
   const handleSelectSession = useCallback((id: string) => {
     setActiveSessionId(id);
@@ -439,6 +543,7 @@ export const App: React.FC = () => {
       agent: selectedAgents,
       starred: starredOnly || undefined,
       project: selectedProject || undefined,
+      tag: selectedTag || undefined,
       month: selectedMonth || undefined,
       includeSubagents,
       sort: sortBy === "turns" ? "turns" : undefined,
@@ -466,6 +571,7 @@ export const App: React.FC = () => {
     selectedAgents,
     starredOnly,
     selectedProject,
+    selectedTag,
     selectedMonth,
     includeSubagents,
     sortBy,
@@ -490,6 +596,7 @@ export const App: React.FC = () => {
     setSelectedAgents([]);
     setStarredOnly(false);
     setSelectedProject("");
+    setSelectedTag("");
     setSelectedMonth("");
   }, []);
 
@@ -500,6 +607,7 @@ export const App: React.FC = () => {
         return false;
       }
       if (selectedProject && item.project_id !== selectedProject) return false;
+      if (selectedTag && !(item.tags ?? []).includes(selectedTag)) return false;
       if (selectedMonth) {
         const m = /^\d{4}-\d{2}/.test(item.updated_at)
           ? item.updated_at.slice(0, 7)
@@ -512,7 +620,7 @@ export const App: React.FC = () => {
       }
       return true;
     },
-    [includeSubagents, selectedAgents, selectedProject, selectedMonth],
+    [includeSubagents, selectedAgents, selectedProject, selectedTag, selectedMonth],
   );
 
   const handleToggleStar = useCallback(
@@ -923,22 +1031,363 @@ export const App: React.FC = () => {
     [sessions, activeSessionId, handleSelectSession],
   );
 
+  const handleSaveAnnotation = useCallback(
+    async (patch: SessionAnnotationPatchPayload): Promise<boolean> => {
+      if (!sessionDetail || savingAnnotation) return false;
+      const targetId = sessionDetail.meta.id;
+      setSavingAnnotation(true);
+      try {
+        const res = await updateSessionAnnotation(targetId, patch);
+        patchCachedSessionAnnotation(res);
+        const nextTags = res.tags.length > 0 ? res.tags : undefined;
+
+        setSessionDetail((prev) =>
+          prev && prev.meta.id === res.id
+            ? {
+                ...prev,
+                meta: {
+                  ...prev.meta,
+                  title: res.title,
+                  tags: nextTags,
+                },
+                entry: {
+                  ...prev.entry,
+                  title: res.title,
+                  tags: nextTags,
+                },
+                annotation: res.annotation,
+                ...(res.original_title
+                  ? { original_title: res.original_title }
+                  : {}),
+              }
+            : prev,
+        );
+
+        const patchRow = (item: SessionListItem): SessionListItem =>
+          item.id === res.id
+            ? {
+                ...item,
+                title: res.title,
+                tags: nextTags,
+                note: res.note,
+                custom_title: res.custom_title,
+                ...(res.original_title
+                  ? { original_title: res.original_title }
+                  : {}),
+              }
+            : item;
+
+        const wasInSessions = sessionsRef.current.some((s) => s.id === res.id);
+        const removedByTagFilter = Boolean(
+          selectedTag && wasInSessions && !res.tags.includes(selectedTag),
+        );
+
+        setSessions((prev) => {
+          const updated = prev.map(patchRow);
+          if (selectedTag && !res.tags.includes(selectedTag)) {
+            return updated.filter((s) => s.id !== res.id);
+          }
+          return updated;
+        });
+        if (removedByTagFilter) {
+          setSessionsTotal((n) => Math.max(0, n - 1));
+        }
+        setPinnedStarred((prev) => {
+          const updated = prev.map(patchRow);
+          if (selectedTag && !res.tags.includes(selectedTag)) {
+            return updated.filter((s) => s.id !== res.id);
+          }
+          return updated;
+        });
+        setMetaNonce((n) => n + 1);
+        if (debouncedQuery.trim().length > 0 || (selectedTag && !wasInSessions && res.tags.includes(selectedTag))) {
+          setListNonce((n) => n + 1);
+        }
+
+        if ("title" in patch) {
+          pushToast(
+            patch.title ? "Updated session title" : "Reverted to original title",
+            "success",
+          );
+        } else if ("note" in patch) {
+          pushToast(
+            patch.note ? "Saved session note" : "Removed session note",
+            "success",
+          );
+        } else if (patch.add_tags?.length) {
+          const cleanAdded = patch.add_tags
+            .map((t) => t.trim().replace(/^#+/, ""))
+            .filter(Boolean);
+          pushToast(
+            cleanAdded.length === 1
+              ? `Added tag #${cleanAdded[0]}`
+              : `Added ${cleanAdded.length} tags`,
+            "success",
+          );
+        } else if (patch.remove_tags?.length) {
+          const cleanRemoved = patch.remove_tags
+            .map((t) => t.trim().replace(/^#+/, ""))
+            .filter(Boolean);
+          pushToast(
+            cleanRemoved.length === 1
+              ? `Removed tag #${cleanRemoved[0]}`
+              : `Removed ${cleanRemoved.length} tags`,
+            "success",
+          );
+        }
+        return true;
+      } catch (err: unknown) {
+        pushToast(
+          err instanceof Error ? err.message : "Failed to save annotation",
+          "error",
+        );
+        return false;
+      } finally {
+        setSavingAnnotation(false);
+      }
+    },
+    [sessionDetail, savingAnnotation, selectedTag, debouncedQuery, pushToast],
+  );
+
+  const handleToggleSelectionMode = useCallback(() => {
+    setSelectionMode((prev) => {
+      if (prev) {
+        setSelectedEids(new Set<string>());
+        setAnchorTurnIndex(null);
+        setHandoffModalOpen(false);
+        return false;
+      }
+      return true;
+    });
+  }, []);
+
+  const handleStartSelectionWithTurn = useCallback(
+    (turnIndex: number) => {
+      const target = conversationModel.turns.find(
+        (t) => t.turnIndex === turnIndex,
+      );
+      if (!target) return;
+      setSelectionMode(true);
+      setSelectedEids(new Set<string>(target.allEids));
+      setAnchorTurnIndex(turnIndex);
+    },
+    [conversationModel.turns],
+  );
+
+  const handleToggleTurn = useCallback(
+    (turn: TurnGroup, opts?: { shiftKey?: boolean }) => {
+      setSelectedEids((prev) => {
+        const next = new Set(prev);
+        if (opts?.shiftKey && anchorTurnIndex !== null) {
+          const lo = Math.min(anchorTurnIndex, turn.turnIndex);
+          const hi = Math.max(anchorTurnIndex, turn.turnIndex);
+          for (const t of conversationModel.turns) {
+            if (t.turnIndex >= lo && t.turnIndex <= hi) {
+              for (const id of t.allEids) next.add(id);
+            }
+          }
+          return next;
+        }
+        const allSelected =
+          turn.allEids.length > 0 && turn.allEids.every((id) => prev.has(id));
+        if (allSelected) {
+          for (const id of turn.allEids) next.delete(id);
+        } else {
+          for (const id of turn.allEids) next.add(id);
+        }
+        return next;
+      });
+      setAnchorTurnIndex(turn.turnIndex);
+    },
+    [anchorTurnIndex, conversationModel.turns],
+  );
+
+  const handleToggleBlockEids = useCallback((eids: string[]) => {
+    if (eids.length === 0) return;
+    setSelectedEids((prev) => {
+      const next = new Set(prev);
+      const allSelected = eids.every((id) => prev.has(id));
+      if (allSelected) {
+        for (const id of eids) next.delete(id);
+      } else {
+        for (const id of eids) next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSelectAllTurns = useCallback(() => {
+    const all = new Set<string>();
+    for (const t of conversationModel.turns) {
+      for (const id of t.allEids) all.add(id);
+    }
+    setSelectedEids(all);
+  }, [conversationModel.turns]);
+
+  const handleSelectLastTurns = useCallback(
+    (count: number) => {
+      const userTurns = conversationModel.turns.filter((t) => !t.isPreamble);
+      const tail = userTurns.slice(-count);
+      const next = new Set<string>();
+      for (const t of tail) {
+        for (const id of t.allEids) next.add(id);
+      }
+      setSelectedEids(next);
+      if (tail.length > 0) {
+        setAnchorTurnIndex(tail[tail.length - 1]!.turnIndex);
+        // For long progressive-windowed sessions, reveal and scroll to the selected tail turns
+        if (conversationModel.turns.length > 60) {
+          handleJumpToTurn(tail[0]!.turnIndex);
+        }
+      }
+    },
+    [conversationModel.turns, handleJumpToTurn],
+  );
+
+  const handleCopySelectedHandoff = useCallback(() => {
+    if (
+      !sessionDetail ||
+      selectionSummary.orderedEids.length === 0 ||
+      copyingHandoff
+    ) {
+      return;
+    }
+    setCopyingHandoff(true);
+    void requestSessionHandoff(sessionDetail.meta.id, {
+      ...(selectionSummary.wholeTurnSpec
+        ? { turns: selectionSummary.wholeTurnSpec }
+        : { eids: selectionSummary.orderedEids }),
+      profile,
+      format: "md",
+      max_tokens: budgetTokens ?? undefined,
+      check_git: true,
+    })
+      .then((res) =>
+        navigator.clipboard.writeText(res.content).then(() => res),
+      )
+      .then((res) => {
+        setCopyingHandoff(false);
+        setCopiedHandoff(true);
+        const driftNote =
+          res.git_drift?.checked && res.git_drift.stale_count > 0
+            ? ` · ${res.git_drift.stale_count} file${res.git_drift.stale_count === 1 ? "" : "s"} changed in git`
+            : "";
+        const scopeLabel =
+          res.selected_turns.length > 0
+            ? `${res.selected_turns.length} ${res.selected_turns.length === 1 ? "turn" : "turns"}`
+            : `${res.selected_events} events`;
+        pushToast(
+          `Copied handoff (${scopeLabel}, ~${res.approx_tokens.toLocaleString()} tok${driftNote})`,
+          "success",
+        );
+        window.setTimeout(() => setCopiedHandoff(false), 1800);
+      })
+      .catch((err: unknown) => {
+        setCopyingHandoff(false);
+        pushToast(
+          err instanceof Error ? err.message : "Could not copy handoff",
+          "error",
+        );
+      });
+  }, [
+    sessionDetail,
+    selectionSummary.orderedEids,
+    selectionSummary.wholeTurnSpec,
+    profile,
+    budgetTokens,
+    copyingHandoff,
+    pushToast,
+  ]);
+
+  const selectionSeamValue = useMemo<SelectionSeamValue>(
+    () => ({
+      mode: selectionMode ? "range" : "none",
+      selectedEids,
+      toggleTurn: handleToggleTurn,
+      toggleEids: handleToggleBlockEids,
+      startSelectionWithTurn: handleStartSelectionWithTurn,
+      renderTurnGutter: (turn) => {
+        const count = turn.allEids.filter((id) => selectedEids.has(id)).length;
+        const isAll = turn.allEids.length > 0 && count === turn.allEids.length;
+        const isPartial = count > 0 && count < turn.allEids.length;
+        return (
+          <button
+            type="button"
+            className="turn-select-box"
+            data-state={isAll ? "checked" : isPartial ? "partial" : "unchecked"}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleToggleTurn(turn, { shiftKey: e.shiftKey });
+            }}
+            aria-label={
+              turn.isPreamble
+                ? "Select preamble"
+                : `Select turn #${turn.turnIndex}`
+            }
+            aria-pressed={isAll || isPartial}
+            title="Click to select turn · Shift+Click to select range"
+          >
+            {isAll ? (
+              <Check size={11} strokeWidth={2.8} />
+            ) : isPartial ? (
+              <Minus size={11} strokeWidth={2.8} />
+            ) : null}
+          </button>
+        );
+      },
+      renderBlockGutter: (eids, eventType) => {
+        if (eventType === "user") return null;
+        const count = eids.filter((id) => selectedEids.has(id)).length;
+        const isAll = count === eids.length && eids.length > 0;
+        return (
+          <button
+            type="button"
+            className="block-select-dot"
+            data-checked={String(isAll)}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleToggleBlockEids(eids);
+            }}
+            title={
+              isAll
+                ? `Exclude ${eventType} block from selection`
+                : `Include ${eventType} block in selection`
+            }
+            aria-label={`Toggle ${eventType} block selection`}
+            aria-pressed={isAll}
+          >
+            {isAll && <Check size={9} strokeWidth={3} />}
+          </button>
+        );
+      },
+    }),
+    [
+      selectionMode,
+      selectedEids,
+      handleToggleTurn,
+      handleToggleBlockEids,
+      handleStartSelectionWithTurn,
+    ],
+  );
+
   // Layered Escape & Workbench Keyboard Shortcuts
   const shortcuts = useMemo(
     () => ({
       onOpenPalette: () => {
-        if (!deleteTarget) setPaletteOpen((v) => !v);
+        if (!deleteTarget && !handoffModalOpen) setPaletteOpen((v) => !v);
       },
       onFocusSearch: () => {
-        if (deleteTarget || paletteOpen) return;
+        if (deleteTarget || paletteOpen || handoffModalOpen) return;
         if (sidebarCollapsed) setSidebarCollapsed(false);
         window.setTimeout(() => searchInputRef.current?.focus(), 30);
       },
       onToggleSidebar: () => {
-        if (!deleteTarget && !paletteOpen) setSidebarCollapsed((v) => !v);
+        if (!deleteTarget && !paletteOpen && !handoffModalOpen) {
+          setSidebarCollapsed((v) => !v);
+        }
       },
       onToggleInspector: () => {
-        if (deleteTarget || paletteOpen) return;
+        if (deleteTarget || paletteOpen || handoffModalOpen) return;
         if (subagentStack.length > 0) {
           setSubagentStack([]);
         } else {
@@ -946,18 +1395,28 @@ export const App: React.FC = () => {
         }
       },
       onNextSession: () => {
-        if (!paletteOpen && !deleteTarget) handleStepSession(1);
+        if (!paletteOpen && !deleteTarget && !handoffModalOpen) {
+          handleStepSession(1);
+        }
       },
       onPrevSession: () => {
-        if (!paletteOpen && !deleteTarget) handleStepSession(-1);
+        if (!paletteOpen && !deleteTarget && !handoffModalOpen) {
+          handleStepSession(-1);
+        }
       },
       onEscape: () => {
-        if (deleteTarget) {
+        if (handoffModalOpen) {
+          setHandoffModalOpen(false);
+        } else if (deleteTarget) {
           if (!deleting) setDeleteTarget(null);
         } else if (paletteOpen) {
           setPaletteOpen(false);
         } else if (subagentStack.length > 0) {
           setSubagentStack([]);
+        } else if (selectionMode) {
+          setSelectionMode(false);
+          setSelectedEids(new Set<string>());
+          setAnchorTurnIndex(null);
         } else if (
           document.activeElement === searchInputRef.current &&
           searchInputRef.current
@@ -966,14 +1425,38 @@ export const App: React.FC = () => {
         }
       },
       onCopyMarkdown: () => {
-        if (!deleteTarget && !paletteOpen) handleCopyMarkdown();
+        if (!deleteTarget && !paletteOpen && !handoffModalOpen) {
+          handleCopyMarkdown();
+        }
       },
       onCopyPath: () => {
-        if (!deleteTarget && !paletteOpen) handleCopyActivePath();
+        if (!deleteTarget && !paletteOpen && !handoffModalOpen) {
+          handleCopyActivePath();
+        }
       },
       onToggleStar: () => {
-        if (!paletteOpen && !deleteTarget) {
+        if (!paletteOpen && !deleteTarget && !handoffModalOpen) {
           handleToggleStarActive();
+        }
+      },
+      onToggleSelectMode: () => {
+        if (
+          !paletteOpen &&
+          !deleteTarget &&
+          !handoffModalOpen &&
+          sessionDetail
+        ) {
+          handleToggleSelectionMode();
+        }
+      },
+      onRenameTitle: () => {
+        if (
+          !paletteOpen &&
+          !deleteTarget &&
+          !handoffModalOpen &&
+          sessionDetail
+        ) {
+          setEditTitleNonce((n) => n + 1);
         }
       },
     }),
@@ -981,11 +1464,15 @@ export const App: React.FC = () => {
       paletteOpen,
       deleteTarget,
       deleting,
+      handoffModalOpen,
+      selectionMode,
+      sessionDetail,
       subagentStack.length,
       sidebarCollapsed,
       handleCopyMarkdown,
       handleCopyActivePath,
       handleToggleStarActive,
+      handleToggleSelectionMode,
       handleStepSession,
     ],
   );
@@ -1024,6 +1511,7 @@ export const App: React.FC = () => {
         selectedAgents={selectedAgents}
         starredOnly={starredOnly}
         selectedProject={selectedProject}
+        selectedTag={selectedTag}
         selectedMonth={selectedMonth}
         includeSubagents={includeSubagents}
         groupBy={groupBy}
@@ -1036,6 +1524,7 @@ export const App: React.FC = () => {
         onResetAgents={() => setSelectedAgents([])}
         onToggleStarredOnly={() => setStarredOnly((v) => !v)}
         onProjectChange={setSelectedProject}
+        onTagChange={setSelectedTag}
         onMonthChange={setSelectedMonth}
         onIncludeSubagentsChange={setIncludeSubagents}
         onGroupByChange={setGroupBy}
@@ -1061,9 +1550,12 @@ export const App: React.FC = () => {
           copiedPath={copiedPath}
           copiedMarkdown={copiedMd}
           copyingMarkdown={copyingMd}
+          selectionMode={selectionMode}
+          selectedTurnCount={selectionSummary.turnCount}
           onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
           onProfileChange={setProfile}
           onToggleStar={handleToggleStarActive}
+          onToggleSelectionMode={handleToggleSelectionMode}
           onRequestDelete={handleRequestDeleteActive}
           onCopyPath={handleCopyActivePath}
           onCopyMarkdown={handleCopyMarkdown}
@@ -1227,7 +1719,7 @@ export const App: React.FC = () => {
                 </h1>
                 <p className="empty-subtitle">
                   {stats && stats.totals.sessions === 0
-                    ? "Collect sessions from Codex, Claude Code, Cursor, Antigravity, Pi, and xzcode into your local archive."
+                    ? "Collect sessions from Codex, Claude Code, Cursor, Antigravity, OpenCode, Gemini CLI, Pi, and xzcode into your local archive."
                     : "Choose any conversation from the archive on the left or press ⌘K to search across all sessions."}
                 </p>
                 {stats && stats.totals.sessions === 0 && (
@@ -1283,9 +1775,12 @@ export const App: React.FC = () => {
                     </div>
                   )}
 
-                  <h1 className="canvas-hero-title">
-                    {formatSessionTitle(sessionDetail.meta)}
-                  </h1>
+                  <EditableHeroTitle
+                    session={sessionDetail}
+                    saving={savingAnnotation}
+                    editTriggerNonce={editTitleNonce}
+                    onSaveAnnotation={handleSaveAnnotation}
+                  />
 
                   <div className="canvas-hero-meta">
                     {sessionDetail.meta.model && (
@@ -1357,24 +1852,62 @@ export const App: React.FC = () => {
                       </button>
                     )}
                   </div>
+
+                  {/* Quiet Archival Curation Bar: Tags & Editorial Marginalia Note */}
+                  <SessionCurationBar
+                    session={sessionDetail}
+                    availableTags={stats?.by_tag ?? []}
+                    activeTagFilter={selectedTag}
+                    saving={savingAnnotation}
+                    onSaveAnnotation={handleSaveAnnotation}
+                    onSelectTagFilter={setSelectedTag}
+                  />
                 </div>
 
-                {/* Conversation Stream */}
-                <ConversationStream
-                  sessionId={sessionDetail.meta.id}
-                  model={conversationModel}
-                  agent={sessionDetail.meta.agent}
-                  sessionModel={sessionDetail.meta.model}
-                  childrenList={sessionDetail.children}
-                  onOpenSubagent={handleOpenSubagentFromCanvas}
-                  globalExpandAlt={globalExpandAlt}
-                  variant="canvas"
-                  jumpTarget={jumpTarget}
-                />
+                {/* Conversation Stream wrapped with Phase-2 SelectionSeam */}
+                <SelectionSeamContext.Provider value={selectionSeamValue}>
+                  <ConversationStream
+                    sessionId={sessionDetail.meta.id}
+                    model={conversationModel}
+                    agent={sessionDetail.meta.agent}
+                    sessionModel={sessionDetail.meta.model}
+                    childrenList={sessionDetail.children}
+                    onOpenSubagent={handleOpenSubagentFromCanvas}
+                    globalExpandAlt={globalExpandAlt}
+                    variant="canvas"
+                    jumpTarget={jumpTarget}
+                  />
+                </SelectionSeamContext.Provider>
               </>
             )}
           </div>
         </div>
+
+        {/* Floating Glassmorphic Selection Action Dock */}
+        <SelectionDock
+          visible={selectionMode && Boolean(sessionDetail)}
+          totalTurns={conversationModel.outline.length}
+          selectedTurnCount={selectionSummary.turnCount}
+          selectedEventCount={selectionSummary.eventCount}
+          estimatedTokens={selectionSummary.approxTokens}
+          budgetTokens={budgetTokens}
+          copying={copyingHandoff}
+          copied={copiedHandoff}
+          onBudgetChange={setBudgetTokens}
+          onSelectAll={handleSelectAllTurns}
+          onSelectLastTurns={handleSelectLastTurns}
+          onClearSelection={() => {
+            setSelectedEids(new Set<string>());
+            setAnchorTurnIndex(null);
+          }}
+          onCopyHandoff={handleCopySelectedHandoff}
+          onOpenPreviewModal={() => setHandoffModalOpen(true)}
+          onExit={() => {
+            setSelectionMode(false);
+            setSelectedEids(new Set<string>());
+            setAnchorTurnIndex(null);
+          }}
+        />
       </main>
 
       {/* Zone 3: Right Contextual Drawer (Inspector + Subagent Slide-Over) */}
@@ -1393,7 +1926,25 @@ export const App: React.FC = () => {
         onCloseSubagent={handleCloseSubagent}
         onPromoteSubagentToMain={handlePromoteSubagentToMain}
         onCopyPath={(absPath) => handleCopyPathText(absPath, "subagent")}
+        onSelectTagFilter={(tag) =>
+          setSelectedTag((prev) => (prev === tag ? "" : tag))
+        }
       />
+
+      {/* Handoff Preview, Git Drift & Export Modal */}
+      {sessionDetail && (
+        <HandoffModal
+          open={handoffModalOpen}
+          sessionId={sessionDetail.meta.id}
+          selectedEids={selectionSummary.orderedEids}
+          selectedWholeTurnsSpec={selectionSummary.wholeTurnSpec}
+          initialProfile={profile}
+          availableProfiles={stats?.profiles ?? ["default", "slim", "dialogue"]}
+          initialBudgetTokens={budgetTokens}
+          onClose={() => setHandoffModalOpen(false)}
+          onNotify={pushToast}
+        />
+      )}
 
       {/* Quick Switcher Modal (⌘K) */}
       <CommandPalette

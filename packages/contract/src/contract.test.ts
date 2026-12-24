@@ -6,23 +6,34 @@ import {
   cleanSessionTitle,
   computeRelativeChildPath,
   computeSessionId,
+  exportToHandoffMarkdown,
   exportToMarkdown,
+  formatTurnRanges,
+  mergeAnnotationsJsonl,
   mergeCanonicalJsonl,
   mergeStarsJsonl,
   mergeTombstonesJsonl,
   normalizeGitRemoteUrl,
+  normalizeTag,
+  normalizeTags,
+  parseAnnotationsJsonl,
   parseCanonicalJsonl,
   parseStarsJsonl,
   parseTombstonesJsonl,
+  parseTurnSelector,
   projectSession,
   redactSecrets,
   sanitizeSession,
   scanSecrets,
+  serializeAnnotationsJsonl,
   serializeCanonicalJsonl,
   serializeStarsJsonl,
   serializeTombstonesJsonl,
+  sliceCanonicalSession,
   stripLocalHomePath,
+  trimSessionToBudget,
   type RawExtractedSession,
+  type SessionAnnotationRecord,
   type StarRecord,
   type TombstoneRecord,
 } from "./index.js";
@@ -635,5 +646,205 @@ describe("@xzctx/contract sanitization & retention", () => {
       serializeCanonicalJsonl(sB),
     );
     assert.equal(merged.events.length, 5);
+  });
+
+  it("normalizes tags and performs field-level 3-way conflict-free merges for annotations.jsonl", () => {
+    assert.equal(normalizeTag("  #Auth Flow  "), "auth-flow");
+    assert.deepEqual(normalizeTags(["#Bug", "bug", "API v2", "  "]), ["api-v2", "bug"]);
+
+    const base: SessionAnnotationRecord = {
+      id: "ses_111111111111",
+      title: "Original Custom Title",
+      note: "Initial note",
+      tags: ["auth", "wip"],
+      updated_at: "2026-12-23T10:00:00.000Z",
+      title_updated_at: "2026-12-23T10:00:00.000Z",
+      note_updated_at: "2026-12-23T10:00:00.000Z",
+      tags_updated_at: "2026-12-23T10:00:00.000Z",
+    };
+
+    // Device A renames title & removes `wip` & adds `v2`
+    const local: SessionAnnotationRecord = {
+      ...base,
+      title: "OAuth Mutex Fix",
+      tags: ["auth", "v2"],
+      updated_at: "2026-12-23T10:05:00.000Z",
+      title_updated_at: "2026-12-23T10:05:00.000Z",
+      tags_updated_at: "2026-12-23T10:05:00.000Z",
+    };
+
+    // Device B edits note & adds `reviewed` (still has old title and `wip`)
+    const remote: SessionAnnotationRecord = {
+      ...base,
+      note: "Verified in production",
+      tags: ["auth", "wip", "reviewed"],
+      updated_at: "2026-12-23T10:06:00.000Z",
+      note_updated_at: "2026-12-23T10:06:00.000Z",
+      tags_updated_at: "2026-12-23T10:06:00.000Z",
+    };
+
+    const parsed = parseAnnotationsJsonl(
+      `${serializeAnnotationsJsonl([local])}bad-json\n`,
+    );
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0]!.title, "OAuth Mutex Fix");
+
+    const merged = mergeAnnotationsJsonl(
+      serializeAnnotationsJsonl([local]),
+      serializeAnnotationsJsonl([remote]),
+      serializeAnnotationsJsonl([base]),
+    );
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0]!.title, "OAuth Mutex Fix");
+    assert.equal(merged[0]!.note, "Verified in production");
+    assert.deepEqual(merged[0]!.tags, ["auth", "reviewed", "v2"]);
+
+    // Concurrent edit on same scalar field resolves by per-field LWW timestamp
+    const localTitleLater: SessionAnnotationRecord = {
+      ...base,
+      title: "Later Title",
+      updated_at: "2026-12-23T10:10:00.000Z",
+      title_updated_at: "2026-12-23T10:10:00.000Z",
+    };
+    const remoteTitleEarlier: SessionAnnotationRecord = {
+      ...base,
+      title: "Earlier Title",
+      updated_at: "2026-12-23T10:02:00.000Z",
+      title_updated_at: "2026-12-23T10:02:00.000Z",
+    };
+    const mergedLww = mergeAnnotationsJsonl(
+      serializeAnnotationsJsonl([localTitleLater]),
+      serializeAnnotationsJsonl([remoteTitleEarlier]),
+      serializeAnnotationsJsonl([base]),
+    );
+    assert.equal(mergedLww[0]!.title, "Later Title");
+
+    // Local cleared entire annotation while remote did not change -> dropped cleanly
+    const mergedClear = mergeAnnotationsJsonl(
+      "",
+      serializeAnnotationsJsonl([base]),
+      serializeAnnotationsJsonl([base]),
+    );
+    assert.equal(mergedClear.length, 0);
+
+    // Clear title at T1 then edit note at T3 vs remote editing title at T2:
+    // Because title_updated_at preserves T1, remote's newer T2 title MUST survive!
+    const localClearedTitleThenEditedNote: SessionAnnotationRecord = {
+      id: base.id,
+      note: "Updated note at T3",
+      tags: base.tags,
+      updated_at: "2026-12-23T10:03:00.000Z",
+      title_updated_at: "2026-12-23T10:01:00.000Z",
+      note_updated_at: "2026-12-23T10:03:00.000Z",
+      tags_updated_at: "2026-12-23T10:00:00.000Z",
+    };
+    const remoteEditedTitleAtT2: SessionAnnotationRecord = {
+      ...base,
+      title: "Newer Remote Title T2",
+      updated_at: "2026-12-23T10:02:00.000Z",
+      title_updated_at: "2026-12-23T10:02:00.000Z",
+    };
+    const mergedClearVsEdit = mergeAnnotationsJsonl(
+      serializeAnnotationsJsonl([localClearedTitleThenEditedNote]),
+      serializeAnnotationsJsonl([remoteEditedTitleAtT2]),
+      serializeAnnotationsJsonl([base]),
+    );
+    assert.equal(mergedClearVsEdit[0]!.title, "Newer Remote Title T2");
+    assert.equal(mergedClearVsEdit[0]!.note, "Updated note at T3");
+  });
+
+  it("parses turn selectors, slices sessions, trims to budget, and renders handoff Markdown", () => {
+    assert.equal(formatTurnRanges([1, 2, 3, 5, 7, 8, 9]), "1-3, 5, 7-9");
+    assert.equal(formatTurnRanges(Array.from({ length: 72 }, (_, i) => i + 1)), "1-72");
+    assert.equal(formatTurnRanges([]), "");
+    assert.deepEqual(Array.from(parseTurnSelector("2-4,6", 7)).sort((a, b) => a - b), [2, 3, 4, 6]);
+    assert.deepEqual(Array.from(parseTurnSelector("last:2", 5)).sort((a, b) => a - b), [4, 5]);
+    assert.deepEqual(Array.from(parseTurnSelector("3-", 5)).sort((a, b) => a - b), [3, 4, 5]);
+    assert.deepEqual(Array.from(parseTurnSelector("-2", 5)).sort((a, b) => a - b), [1, 2]);
+    assert.throws(() => parseTurnSelector("5-2", 5));
+    assert.throws(() => parseTurnSelector("bad", 5));
+
+    const session = sanitizeSession(
+      {
+        agent: "codex",
+        native_id: "handoff-1",
+        model: "gpt-5",
+        cwd_abs: "/Users/alice/app",
+        created_at: "2026-12-23T10:00:00Z",
+        events: [
+          { type: "user", ts: "2026-12-23T10:00:01Z", text: "Turn 1: inspect auth.ts" },
+          { type: "thinking", ts: "2026-12-23T10:00:02Z", text: "Long reasoning " + "thought ".repeat(120) },
+          { type: "tool_call", ts: "2026-12-23T10:00:03Z", call_id: "c1", name: "read_file", args: { path: "/Users/alice/app/src/auth.ts" } },
+          { type: "tool_result", ts: "2026-12-23T10:00:04Z", call_id: "c1", ok: true, text: "file body" },
+          { type: "assistant", ts: "2026-12-23T10:00:05Z", text: "Turn 1 answer." },
+          { type: "user", ts: "2026-12-23T10:01:01Z", text: "Turn 2: update login.ts" },
+          { type: "tool_call", ts: "2026-12-23T10:01:02Z", call_id: "c2", name: "edit_file", args: { path: "/Users/alice/app/src/login.ts", old_string: "a", new_string: "b" } },
+          { type: "tool_result", ts: "2026-12-23T10:01:03Z", call_id: "c2", ok: true, text: "ok ".repeat(300) },
+          { type: "assistant", ts: "2026-12-23T10:01:04Z", text: "Turn 2 updated login.ts successfully." },
+          { type: "user", ts: "2026-12-23T10:02:01Z", text: "Turn 3: run tests" },
+          { type: "assistant", ts: "2026-12-23T10:02:05Z", text: "All tests pass." },
+        ],
+      },
+      {
+        device: "mbp",
+        project_id: "github.com/alice/app",
+        repo_root: "/Users/alice/app",
+        homeDir: "/Users/alice",
+      },
+    )!;
+
+    // Slice to turns 2-3
+    const sliced = sliceCanonicalSession(session, { turns: "2-3" });
+    assert.equal(sliced.total_turns, 3);
+    assert.deepEqual(sliced.selected_turns, [2, 3]);
+    assert.equal(sliced.session.meta.stats.turns, 2);
+    assert.deepEqual(sliced.session.meta.files_touched, ["src/login.ts"]);
+    // Sliced session must round-trip as valid Canonical JSONL v1
+    const roundTripped = parseCanonicalJsonl(serializeCanonicalJsonl(sliced.session));
+    assert.equal(roundTripped.events.length, sliced.session.events.length);
+
+    // Budget trimming drops thinking & verbose tool outputs to stay within maxChars
+    const trimmed = trimSessionToBudget(session, { maxChars: 900 });
+    assert.equal(trimmed.trimmed, true);
+    assert.ok(trimmed.final_chars <= 900, `Expected <= 900 chars, got ${trimmed.final_chars}`);
+    assert.equal(
+      trimmed.session.events.some((e) => e.type === "thinking"),
+      false,
+    );
+
+    // Handoff Markdown includes note, tags, compact turn range, original turn headings, and git drift section
+    const turnMap = new Map<string, number>();
+    let tNum = 0;
+    for (const ev of session.events) {
+      if (ev.type === "user" && ev.branch !== "alt") {
+        tNum += 1;
+        turnMap.set(ev.eid, tNum);
+      }
+    }
+    const md = exportToHandoffMarkdown(sliced.session, {
+      title: "Custom Handoff Title",
+      note: "Continue from Turn 3",
+      tags: ["auth", "handoff"],
+      totalTurns: sliced.total_turns,
+      selectedTurns: sliced.selected_turns,
+      turnNumberByEid: turnMap,
+      gitDrift: {
+        checked: true,
+        current_branch: "main",
+        current_commit: "deadbeef",
+        stale_count: 1,
+        unchanged_count: 0,
+        files: [{ path: "src/login.ts", status: "modified_uncommitted" }],
+      },
+    });
+    assert.ok(md.includes("# Handoff Context: Custom Handoff Title"));
+    assert.ok(md.includes("Turns 2-3 (2/3 turns"));
+    assert.ok(md.includes("### Turn 2 · User"));
+    assert.ok(md.includes("### Turn 3 · User"));
+    assert.ok(!md.includes("### Turn 1 · User"));
+    assert.ok(md.includes("Continue from Turn 3"));
+    assert.ok(md.includes("`#auth`"));
+    assert.ok(md.includes("uncommitted local edits"));
+    assert.ok(md.includes("Turn 2 updated login.ts successfully."));
   });
 });

@@ -3,6 +3,8 @@ import { AntigravityAdapter } from "./antigravity.js";
 import { ClaudeCodeAdapter } from "./claude-code.js";
 import { CodexAdapter } from "./codex.js";
 import { CursorAdapter } from "./cursor.js";
+import { GeminiCliAdapter } from "./gemini-cli.js";
+import { OpenCodeAdapter } from "./opencode.js";
 import { PiAdapter } from "./pi.js";
 import { XzcodeAdapter } from "./xzcode.js";
 
@@ -14,6 +16,8 @@ export { ClaudeCodeAdapter } from "./claude-code.js";
 export { CodexAdapter } from "./codex.js";
 export { AntigravityAdapter } from "./antigravity.js";
 export { CursorAdapter, parseCursorEmbeddedTimestamp } from "./cursor.js";
+export { OpenCodeAdapter } from "./opencode.js";
+export { GeminiCliAdapter } from "./gemini-cli.js";
 
 export function createDefaultAdapters(): SessionAdapter[] {
   return [
@@ -23,6 +27,8 @@ export function createDefaultAdapters(): SessionAdapter[] {
     new CodexAdapter(),
     new AntigravityAdapter(),
     new CursorAdapter(),
+    new OpenCodeAdapter(),
+    new GeminiCliAdapter(),
   ];
 }
 

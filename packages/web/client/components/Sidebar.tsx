@@ -6,11 +6,13 @@ import {
   Clock,
   FolderGit2,
   GitBranch,
+  Hash,
   Loader2,
   MessageSquare,
   RefreshCw,
   Search,
   Star,
+  StickyNote,
   Trash2,
   X,
 } from "lucide-react";
@@ -53,6 +55,7 @@ export interface SidebarProps {
   selectedAgents: string[];
   starredOnly: boolean;
   selectedProject: string;
+  selectedTag: string;
   selectedMonth: string;
   includeSubagents: boolean;
   groupBy: GroupByMode;
@@ -65,6 +68,7 @@ export interface SidebarProps {
   onResetAgents: () => void;
   onToggleStarredOnly: () => void;
   onProjectChange: (project: string) => void;
+  onTagChange: (tag: string) => void;
   onMonthChange: (month: string) => void;
   onIncludeSubagentsChange: (next: boolean) => void;
   onGroupByChange: (mode: GroupByMode) => void;
@@ -207,7 +211,29 @@ const SessionRow: React.FC<SessionRowProps> = ({
             ↳ {item.lineage.role ?? item.lineage.relation}
           </span>
         )}
+        {item.note && (
+          <span
+            className="row-note-indicator"
+            title={`Note: ${item.note}`}
+            aria-label="Has note"
+          >
+            <StickyNote size={10} />
+          </span>
+        )}
       </div>
+
+      {item.tags && item.tags.length > 0 && (
+        <div className="session-row-tags">
+          {item.tags.slice(0, 3).map((tag) => (
+            <span key={tag} className="row-tag-chip">
+              #{tag}
+            </span>
+          ))}
+          {item.tags.length > 3 && (
+            <span className="row-tag-more">+{item.tags.length - 3}</span>
+          )}
+        </div>
+      )}
 
       {showSnippets &&
         searchQuery.trim() &&
@@ -245,6 +271,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   selectedAgents,
   starredOnly,
   selectedProject,
+  selectedTag,
   selectedMonth,
   includeSubagents,
   groupBy,
@@ -257,6 +284,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onResetAgents,
   onToggleStarredOnly,
   onProjectChange,
+  onTagChange,
   onMonthChange,
   onIncludeSubagentsChange,
   onGroupByChange,
@@ -308,7 +336,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     };
   }, [healthOpen]);
 
-  // Build ordered agent pills from stats (always covering known 6 agents or present agents)
+  // Build ordered agent pills from stats (always covering known 8 agents or present agents)
   const agentPills = useMemo(() => {
     const statsMap = new Map(
       (stats?.by_agent ?? []).map((a) => [a.agent, a]),
@@ -390,7 +418,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
     selectedAgents.length > 0 ||
     starredOnly ||
     selectedProject.length > 0 ||
+    selectedTag.length > 0 ||
     selectedMonth.length > 0;
+
+  const visibleTags = useMemo(() => {
+    const raw = stats?.by_tag ?? [];
+    return raw
+      .map((t) => ({
+        tag: t.tag,
+        count: includeSubagents ? t.sessions : t.main_sessions,
+      }))
+      .filter((t) => t.count > 0 || t.tag === selectedTag);
+  }, [stats?.by_tag, includeSubagents, selectedTag]);
 
   return (
     <aside className="sidebar-zone" aria-label="Session Navigator">
@@ -553,7 +592,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
 
-        {/* 6-Agent & Starred Filter Pills */}
+        {/* 8-Agent & Starred Filter Pills */}
         <div className="agent-filter-strip" role="group" aria-label="Filter by agent or starred">
           <button
             type="button"
@@ -654,6 +693,37 @@ export const Sidebar: React.FC<SidebarProps> = ({
             ))}
           </select>
         </div>
+
+        {/* Tag Filter Strip (only rendered when vault has tagged sessions) */}
+        {visibleTags.length > 0 && (
+          <div className="sidebar-tag-strip" role="group" aria-label="Filter by tag">
+            {visibleTags.slice(0, 12).map((t) => {
+              const isActive = selectedTag === t.tag;
+              return (
+                <button
+                  key={t.tag}
+                  type="button"
+                  className={
+                    isActive
+                      ? "sidebar-tag-pill active"
+                      : "sidebar-tag-pill"
+                  }
+                  onClick={() => onTagChange(isActive ? "" : t.tag)}
+                  aria-pressed={isActive}
+                  title={
+                    isActive
+                      ? `Clear #${t.tag} filter`
+                      : `Filter by #${t.tag} (${t.count})`
+                  }
+                >
+                  <Hash size={10} />
+                  <span>{t.tag}</span>
+                  <span className="pill-count">{t.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Sort (Recent / Turns) + Grouping (Date / Project) */}
         <div className="sidebar-view-row">

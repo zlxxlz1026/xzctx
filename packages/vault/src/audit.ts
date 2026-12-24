@@ -6,7 +6,12 @@ import {
   scanSecrets,
   type CustomRedactionRules,
 } from "@xzctx/contract";
-import { getSessionsDir, loadVaultConfig, resolveVaultDir } from "./config.js";
+import {
+  getAnnotationsPath,
+  getSessionsDir,
+  loadVaultConfig,
+  resolveVaultDir,
+} from "./config.js";
 
 export interface AuditFinding {
   rel_path: string;
@@ -57,7 +62,15 @@ function getStagedSessionFiles(vaultDir: string): string[] {
   try {
     const out = execFileSync(
       "git",
-      ["diff", "--cached", "--name-only", "--diff-filter=ACMR", "--", "sessions"],
+      [
+        "diff",
+        "--cached",
+        "--name-only",
+        "--diff-filter=ACMR",
+        "--",
+        "sessions",
+        "annotations.jsonl",
+      ],
       {
         cwd: vaultDir,
         encoding: "utf8",
@@ -120,6 +133,10 @@ export function auditVault(opts: AuditOptions = {}): AuditReport {
     );
   } else {
     walkJsonlFiles(getSessionsDir(vaultDir), targetFiles);
+    const annPath = getAnnotationsPath(vaultDir);
+    if (fs.existsSync(annPath)) {
+      targetFiles.push(annPath);
+    }
   }
 
   const findings: AuditFinding[] = [];

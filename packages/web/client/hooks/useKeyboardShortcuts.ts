@@ -11,6 +11,8 @@ export interface KeyboardShortcutHandlers {
   onCopyMarkdown?: () => void;
   onCopyPath?: () => void;
   onToggleStar?: () => void;
+  onToggleSelectMode?: () => void;
+  onRenameTitle?: () => void;
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -68,6 +70,12 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers): void {
       } else if (e.key === "s" && handlers.onToggleStar) {
         e.preventDefault();
         handlers.onToggleStar();
+      } else if (e.key === "v" && handlers.onToggleSelectMode) {
+        e.preventDefault();
+        handlers.onToggleSelectMode();
+      } else if (e.key === "r" && handlers.onRenameTitle) {
+        e.preventDefault();
+        handlers.onRenameTitle();
       }
     };
 

@@ -8,6 +8,7 @@ import {
   Moon,
   PanelLeft,
   PanelRight,
+  Scissors,
   Star,
   Sun,
   Trash2,
@@ -35,9 +36,12 @@ export interface SessionHeaderProps {
   copiedPath: boolean;
   copiedMarkdown: boolean;
   copyingMarkdown: boolean;
+  selectionMode: boolean;
+  selectedTurnCount: number;
   onToggleSidebar: () => void;
   onProfileChange: (profile: string) => void;
   onToggleStar: () => void;
+  onToggleSelectionMode: () => void;
   onRequestDelete: () => void;
   onCopyPath: () => void;
   onCopyMarkdown: () => void;
@@ -56,9 +60,12 @@ export const SessionHeader: React.FC<SessionHeaderProps> = ({
   copiedPath,
   copiedMarkdown,
   copyingMarkdown,
+  selectionMode,
+  selectedTurnCount,
   onToggleSidebar,
   onProfileChange,
   onToggleStar,
+  onToggleSelectionMode,
   onRequestDelete,
   onCopyPath,
   onCopyMarkdown,
@@ -80,13 +87,16 @@ export const SessionHeader: React.FC<SessionHeaderProps> = ({
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDownloadOpen(false);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setDownloadOpen(false);
+      }
     };
     document.addEventListener("mousedown", onDocClick);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     return () => {
       document.removeEventListener("mousedown", onDocClick);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
     };
   }, [downloadOpen]);
 
@@ -190,6 +200,32 @@ export const SessionHeader: React.FC<SessionHeaderProps> = ({
                 size={14}
                 fill={session.starred ? "currentColor" : "none"}
               />
+            </button>
+
+            {/* Select Conversation Segments for Handoff / Export (shortcut: v) */}
+            <button
+              type="button"
+              className={
+                selectionMode
+                  ? "icon-btn icon-btn-bordered select-mode-btn active"
+                  : "icon-btn icon-btn-bordered select-mode-btn"
+              }
+              onClick={onToggleSelectionMode}
+              aria-pressed={selectionMode}
+              title={
+                selectionMode
+                  ? "Exit segment selection mode (Esc)"
+                  : "Select specific turns/segments to copy or save handoff (v)"
+              }
+            >
+              <Scissors size={14} />
+              <span className="copy-md-label">
+                {selectionMode
+                  ? selectedTurnCount > 0
+                    ? `Selected (${selectedTurnCount})`
+                    : "Selecting"
+                  : "Select"}
+              </span>
             </button>
 
             {/* Copy Absolute JSONL Path (for handing context directly to another Agent) */}

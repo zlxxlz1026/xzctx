@@ -4,10 +4,12 @@ import path from "node:path";
 import {
   CONTRACT_VERSION,
   VaultConfigSchema,
+  mergeAnnotationsJsonl,
   mergeCanonicalJsonl,
   mergeStarsJsonl,
   mergeTombstonesJsonl,
   parseMetaLine,
+  serializeAnnotationsJsonl,
   serializeCanonicalJsonl,
   serializeStarsJsonl,
   serializeTombstonesJsonl,
@@ -32,6 +34,7 @@ const TRACKED_VAULT_PATHS = [
   ".gitignore",
   "tombstones.jsonl",
   "stars.jsonl",
+  "annotations.jsonl",
 ] as const;
 
 export interface SyncOptions {
@@ -172,7 +175,8 @@ function conflictResolutionPriority(rel: string): number {
   if (rel === "vault.json") return 1;
   if (rel === "tombstones.jsonl") return 2;
   if (rel === "stars.jsonl") return 3;
-  return 4;
+  if (rel === "annotations.jsonl") return 4;
+  return 5;
 }
 
 function autoResolveConflicts(vaultDir: string): string[] {
@@ -225,6 +229,20 @@ function autoResolveConflicts(vaultDir: string): string[] {
       const theirs = readGitStage(vaultDir, 3, rel) ?? "";
       const merged = mergeStarsJsonl(ours, theirs, base);
       writeFileAtomic(path.join(vaultDir, rel), serializeStarsJsonl(merged));
+      git(vaultDir, ["add", "--", rel]);
+      resolved.push(rel);
+      continue;
+    }
+
+    if (rel === "annotations.jsonl") {
+      const base = readGitStage(vaultDir, 1, rel) ?? "";
+      const ours = readGitStage(vaultDir, 2, rel) ?? "";
+      const theirs = readGitStage(vaultDir, 3, rel) ?? "";
+      const merged = mergeAnnotationsJsonl(ours, theirs, base);
+      writeFileAtomic(
+        path.join(vaultDir, rel),
+        serializeAnnotationsJsonl(merged),
+      );
       git(vaultDir, ["add", "--", rel]);
       resolved.push(rel);
       continue;
@@ -312,8 +330,9 @@ function getPendingPushSessionFiles(
         `origin/${branch}..HEAD`,
         "--",
         "sessions",
+        "annotations.jsonl",
       ])
-    : tryGit(vaultDir, ["ls-files", "--", "sessions"]);
+    : tryGit(vaultDir, ["ls-files", "--", "sessions", "annotations.jsonl"]);
   if (!res.ok || !res.stdout) return [];
   return res.stdout
     .split(/\r?\n/)
@@ -415,6 +434,12 @@ function runSyncUnlocked(vaultDir: string, opts: SyncOptions): SyncResult {
           ) {
             git(vaultDir, ["add", "--", "stars.jsonl"]);
           }
+          if (
+            rec.removed_annotations > 0 &&
+            fs.existsSync(path.join(vaultDir, "annotations.jsonl"))
+          ) {
+            git(vaultDir, ["add", "--", "annotations.jsonl"]);
+          }
 
           const dedup = deduplicateVaultSessionFiles(vaultDir);
           deduplicatedSessions.push(...dedup.merged_ids);
@@ -456,6 +481,7 @@ function runSyncUnlocked(vaultDir: string, opts: SyncOptions): SyncResult {
         if (
           rec.removed_paths.length > 0 ||
           rec.removed_stars > 0 ||
+          rec.removed_annotations > 0 ||
           dedup.removed_paths.length > 0
         ) {
           for (const rel of [...rec.removed_paths, ...dedup.removed_paths]) {
@@ -469,6 +495,12 @@ function runSyncUnlocked(vaultDir: string, opts: SyncOptions): SyncResult {
             fs.existsSync(path.join(vaultDir, "stars.jsonl"))
           ) {
             git(vaultDir, ["add", "--", "stars.jsonl"]);
+          }
+          if (
+            rec.removed_annotations > 0 &&
+            fs.existsSync(path.join(vaultDir, "annotations.jsonl"))
+          ) {
+            git(vaultDir, ["add", "--", "annotations.jsonl"]);
           }
           const stagedRec = tryGit(vaultDir, ["diff", "--cached", "--quiet"]);
           if (!stagedRec.ok) {

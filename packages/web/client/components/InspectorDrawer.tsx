@@ -7,16 +7,26 @@ import {
   Copy,
   FileCode2,
   GitBranch,
+  Loader2,
+  RefreshCw,
+  StickyNote,
   X,
 } from "lucide-react";
 import type {
+  FileDriftEntry,
+  FileDriftStatus,
+  GitDriftReport,
   ManifestEntry,
   SessionDetailResponse,
   SubagentRefEvent,
 } from "../lib/types";
 import type { TurnOutlineItem } from "../lib/conversation";
 import { buildConversationModel } from "../lib/conversation";
-import { ApiError, fetchSessionDetail } from "../lib/api";
+import {
+  ApiError,
+  fetchSessionDetail,
+  fetchSessionGitDrift,
+} from "../lib/api";
 import { getAgentMeta } from "../lib/agents";
 import {
   formatBytes,
@@ -56,6 +66,27 @@ export interface InspectorDrawerProps {
   onCloseSubagent: () => void;
   onPromoteSubagentToMain: (childId: string) => void;
   onCopyPath?: (absPath: string) => void;
+  onSelectTagFilter?: (tag: string) => void;
+}
+
+function inspectorDriftPill(status: FileDriftStatus): {
+  label: string;
+  tone: "ok" | "warn" | "err" | "muted";
+} {
+  switch (status) {
+    case "unchanged":
+      return { label: "clean", tone: "ok" };
+    case "modified_committed":
+      return { label: "git mod", tone: "warn" };
+    case "modified_uncommitted":
+      return { label: "dirty", tone: "warn" };
+    case "modified_both":
+      return { label: "mod+dirty", tone: "err" };
+    case "deleted":
+      return { label: "deleted", tone: "err" };
+    case "not_in_repo":
+      return { label: "ext", tone: "muted" };
+  }
 }
 
 function renderBreakablePath(text: string): React.ReactNode {
@@ -115,10 +146,13 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onCloseSubagent,
   onPromoteSubagentToMain,
   onCopyPath,
+  onSelectTagFilter,
 }) => {
   const [tab, setTab] = useState<InspectorTab>("overview");
   const [fileFilter, setFileFilter] = useState("");
   const [copiedSubPath, setCopiedSubPath] = useState(false);
+  const [gitDrift, setGitDrift] = useState<GitDriftReport | null>(null);
+  const [gitDriftLoading, setGitDriftLoading] = useState(false);
 
   // Mode B (Subagent Slide-Over) data fetching
   const activeFrame =
@@ -135,7 +169,36 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
   useEffect(() => {
     setFileFilter("");
+    setGitDrift(null);
+    setGitDriftLoading(false);
   }, [session?.meta.id]);
+
+  const handleCheckGitDrift = () => {
+    if (!session || gitDriftLoading) return;
+    setGitDriftLoading(true);
+    void fetchSessionGitDrift(session.meta.id)
+      .then((res) => {
+        setGitDrift(res);
+        setGitDriftLoading(false);
+      })
+      .catch(() => {
+        setGitDriftLoading(false);
+      });
+  };
+
+  const driftByPath = useMemo(() => {
+    const map = new Map<string, FileDriftEntry>();
+    const cwdRel = session?.meta.cwd_rel?.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    for (const f of gitDrift?.files ?? []) {
+      map.set(f.path, f);
+      const norm = f.path.replace(/\\/g, "/").replace(/^\.\//, "");
+      map.set(norm, f);
+      if (cwdRel && norm.startsWith(`${cwdRel}/`)) {
+        map.set(norm.slice(cwdRel.length + 1), f);
+      }
+    }
+    return map;
+  }, [gitDrift, session?.meta.cwd_rel]);
 
   useEffect(() => {
     if (!activeFrame) {
@@ -561,6 +624,25 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               </div>
             </div>
 
+            {session.annotation?.note && (
+              <div className="meta-kv-row" style={{ marginBottom: 12 }}>
+                <span className="meta-kv-label" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <StickyNote size={11} />
+                  <span>Note</span>
+                </span>
+                <span
+                  style={{
+                    fontSize: 12.5,
+                    lineHeight: 1.5,
+                    color: "var(--ink-primary)",
+                    whiteSpace: "pre-wrap",
+                  }}
+                >
+                  {session.annotation.note}
+                </span>
+              </div>
+            )}
+
             {meta.summary && (
               <div className="meta-kv-row" style={{ marginBottom: 12 }}>
                 <span className="meta-kv-label">Summary</span>
@@ -581,9 +663,15 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 <span className="meta-kv-label">Tags</span>
                 <div className="inspector-tags">
                   {meta.tags.map((t) => (
-                    <span key={t} className="inspector-tag">
-                      {t}
-                    </span>
+                    <button
+                      key={t}
+                      type="button"
+                      className="inspector-tag inspector-tag-btn"
+                      onClick={() => onSelectTagFilter?.(t)}
+                      title={`Filter sidebar by #${t}`}
+                    >
+                      #{t}
+                    </button>
                   ))}
                 </div>
               </div>
@@ -684,6 +772,34 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
         {tab === "files" && (
           <>
+            {rawFilesCount > 0 && (
+              <div className="inspector-files-toolbar">
+                <button
+                  type="button"
+                  className="inspector-drift-btn"
+                  onClick={handleCheckGitDrift}
+                  disabled={gitDriftLoading}
+                  title="Check whether touched files changed in local Git since this session"
+                >
+                  {gitDriftLoading ? (
+                    <Loader2 size={12} className="spin" />
+                  ) : (
+                    <RefreshCw size={12} />
+                  )}
+                  <span>
+                    {gitDrift ? "Re-check Git drift" : "Check Git drift"}
+                  </span>
+                </button>
+                {gitDrift && (
+                  <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    {gitDrift.checked
+                      ? `${gitDrift.stale_count} changed · ${gitDrift.unchanged_count} clean`
+                      : "Repo not found"}
+                  </span>
+                )}
+              </div>
+            )}
+
             {rawFilesCount > 10 && (
               <input
                 type="search"
@@ -703,27 +819,46 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               </div>
             ) : (
               <div className="file-list">
-                {filesList.map((f) => (
-                  <div key={f.clean} className="file-row">
-                    <FileCode2
-                      size={14}
-                      style={{
-                        color: "var(--ink-muted)",
-                        marginTop: 2,
-                        flexShrink: 0,
-                      }}
-                    />
-                    <div className="file-row-text">
-                      <div className="file-base">{f.base}</div>
-                      {f.dir && (
-                        <div className="file-dir">
-                          {renderBreakablePath(f.dir)}
+                {filesList.map((f) => {
+                  const normClean = f.clean.replace(/\\/g, "/").replace(/^\.\//, "");
+                  const driftEntry =
+                    driftByPath.get(f.clean) ?? driftByPath.get(normClean);
+                  const pill = driftEntry
+                    ? inspectorDriftPill(driftEntry.status)
+                    : null;
+                  return (
+                    <div key={f.clean} className="file-row">
+                      <FileCode2
+                        size={14}
+                        style={{
+                          color: "var(--ink-muted)",
+                          marginTop: 2,
+                          flexShrink: 0,
+                        }}
+                      />
+                      <div className="file-row-text">
+                        <div className="file-base-row">
+                          <span className="file-base">{f.base}</span>
+                          {pill && (
+                            <span
+                              className="drift-status-pill"
+                              data-tone={pill.tone}
+                              title={driftEntry?.last_commit}
+                            >
+                              {pill.label}
+                            </span>
+                          )}
                         </div>
-                      )}
+                        {f.dir && (
+                          <div className="file-dir">
+                            {renderBreakablePath(f.dir)}
+                          </div>
+                        )}
+                      </div>
+                      <CopyButtonSmall value={f.clean} label="Copy file path" />
                     </div>
-                    <CopyButtonSmall value={f.clean} label="Copy file path" />
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </>

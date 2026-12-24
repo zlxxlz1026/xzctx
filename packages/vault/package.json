@@ -1,6 +1,6 @@
 {
   "name": "@xzctx/vault",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "JSONL session vault storage, local manifest derivation, search, and Git sync for xzctx",
   "license": "MIT",
   "type": "module",

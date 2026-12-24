@@ -449,12 +449,14 @@ const READ_TOOL_NAMES = new Set([
   "read",
   "read_file",
   "readfile",
+  "fs_read",
   "view_file",
   "view_file_outline",
   "view_code_item",
   "cat",
   "open_file",
   "get_file",
+  "read_many_files",
 ]);
 
 const WRITE_TOOL_NAMES = new Set([
@@ -462,9 +464,11 @@ const WRITE_TOOL_NAMES = new Set([
   "write_file",
   "writefile",
   "write_to_file",
+  "fs_write",
   "edit",
   "edit_file",
   "editfile",
+  "replace",
   "str_replace",
   "str_replace_editor",
   "replace_file_content",
@@ -474,6 +478,7 @@ const WRITE_TOOL_NAMES = new Set([
   "create_file",
   "delete_file",
   "patch",
+  "multiedit",
 ]);
 
 const EXEC_TOOL_NAMES = new Set([
@@ -528,6 +533,9 @@ const SEARCH_TOOL_NAMES = new Set([
 const WEB_TOOL_NAMES = new Set([
   "websearch",
   "webfetch",
+  "web_fetch",
+  "web_search",
+  "google_web_search",
   "search_web",
   "read_url_content",
   "fetch_url",
@@ -539,6 +547,7 @@ const SUBAGENT_TOOL_NAMES = new Set([
   "task",
   "spawn_agent",
   "invoke_subagent",
+  "delegate_to_agent",
   "subagent",
   "delegate",
 ]);
@@ -568,11 +577,13 @@ function normalizeRelativeFileTarget(
 ): string {
   const trimmed = rawPath.trim();
   if (!trimmed) return trimmed;
-  const base = repoRoot ?? cwdAbs;
-  if (base && path.isAbsolute(trimmed)) {
-    const rel = path.relative(base, trimmed);
-    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-      return rel.split(path.sep).join("/");
+  if (path.isAbsolute(trimmed)) {
+    const bases = [repoRoot, cwdAbs].filter((b): b is string => Boolean(b));
+    for (const base of bases) {
+      const rel = path.relative(base, trimmed);
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+        return rel.split(path.sep).join("/");
+      }
     }
   }
   return stripLocalHomePath(trimmed, homeDir);

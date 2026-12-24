@@ -4,32 +4,46 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   exportToMarkdown,
+  normalizeTags,
   projectSession,
   resolveProfile,
   serializeCanonicalJsonl,
+  sliceCanonicalSession,
   type DriftAlert,
   type ManifestEntry,
+  type SessionAnnotationRecord,
   type StarRecord,
 } from "@xzctx/contract";
 import {
   VaultLockError,
+  applyAnnotationToEntry,
+  applyAnnotationToSession,
+  buildSessionHandoff,
+  checkGitDriftForSession,
   collectSessions,
   deleteSession,
   findSessions,
+  getAnnotationsPath,
   getManifestPath,
   getStarsPath,
+  loadAnnotationMap,
   loadHealthSnapshot,
   loadStarMap,
   loadVaultConfig,
+  mergeEffectiveTags,
   readManifest,
   resolveSessionById,
   resolveVaultDir,
   starSession,
   unstarSession,
+  updateSessionAnnotation,
+  type TagStatsItem,
 } from "@xzctx/vault";
 import type {
   AgentStatsItem,
+  AnnotationUpdateResponse,
   DeleteSessionResponse,
+  HandoffResponse,
   HealthSummary,
   MonthStatsItem,
   ProjectStatsItem,
@@ -48,7 +62,7 @@ const DEFAULT_PORT = 3456;
 const MAX_PORT_FALLBACK_ATTEMPTS = 20;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
-const MAX_JSON_BODY_BYTES = 64 * 1024;
+const MAX_JSON_BODY_BYTES = 256 * 1024;
 
 const DEFAULT_CLIENT_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -245,7 +259,7 @@ function applyCorsHeaders(
     res.setHeader("Vary", "Origin");
     res.setHeader(
       "Access-Control-Allow-Methods",
-      "GET, POST, PUT, DELETE, OPTIONS",
+      "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     );
     res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   }
@@ -298,7 +312,7 @@ async function readJsonBody(
     const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
     total += buf.length;
     if (total > MAX_JSON_BODY_BYTES) {
-      throw new BodyTooLargeError("Request body exceeds 64KB limit");
+      throw new BodyTooLargeError("Request body exceeds 256KB limit");
     }
     chunks.push(buf);
   }
@@ -518,6 +532,10 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
     fingerprint: string | null;
     map: Map<string, StarRecord>;
   } | null = null;
+  let cachedAnnotations: {
+    fingerprint: string | null;
+    map: Map<string, SessionAnnotationRecord>;
+  } | null = null;
   let collectInProgress = false;
   const syncStatus: SyncStatus = {
     in_progress: false,
@@ -578,12 +596,25 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
     return map;
   }
 
+  function getAnnotationMap(): Map<string, SessionAnnotationRecord> {
+    const annPath = getAnnotationsPath(vaultDir);
+    const fp = getManifestFingerprint(annPath);
+    if (cachedAnnotations && cachedAnnotations.fingerprint === fp) {
+      return cachedAnnotations.map;
+    }
+    const map = loadAnnotationMap(vaultDir);
+    cachedAnnotations = { fingerprint: fp, map };
+    return map;
+  }
+
   function handleStats(res: http.ServerResponse): void {
     const index = getManifestIndex();
     const starMap = getStarMap();
+    const annMap = getAnnotationMap();
     const byAgentMap = new Map<string, AgentStatsItem>();
     const byProjectMap = new Map<string, ProjectStatsItem>();
     const byMonthMap = new Map<string, MonthStatsItem>();
+    const byTagMap = new Map<string, TagStatsItem>();
 
     let mainSessions = 0;
     let subagents = 0;
@@ -663,6 +694,18 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
         mo.bytes += e.file_bytes;
         byMonthMap.set(month, mo);
       }
+
+      const tags = mergeEffectiveTags(e.tags, annMap.get(e.id)?.tags);
+      for (const tag of tags) {
+        const tg = byTagMap.get(tag) ?? {
+          tag,
+          sessions: 0,
+          main_sessions: 0,
+        };
+        tg.sessions += 1;
+        if (!isSub) tg.main_sessions += 1;
+        byTagMap.set(tag, tg);
+      }
     }
 
     const byAgent = Array.from(byAgentMap.values()).sort(
@@ -672,6 +715,9 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
       (a, b) =>
         b.sessions - a.sessions ||
         b.latest_updated_at.localeCompare(a.latest_updated_at),
+    );
+    const byTag = Array.from(byTagMap.values()).sort(
+      (a, b) => b.sessions - a.sessions || a.tag.localeCompare(b.tag),
     );
     const byMonth = Array.from(byMonthMap.values()).sort((a, b) =>
       b.month.localeCompare(a.month),
@@ -700,6 +746,7 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
       },
       by_agent: byAgent,
       by_project: byProject,
+      by_tag: byTag,
       months,
       by_month: byMonth,
       health: buildHealthSummary(vaultDir),
@@ -716,9 +763,11 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
   ): Promise<void> {
     const index = getManifestIndex();
     const starMap = getStarMap();
+    const annMap = getAnnotationMap();
     const q = url.searchParams.get("q")?.trim() || undefined;
     const agentParam = url.searchParams.get("agent")?.trim() || undefined;
     const projectParam = url.searchParams.get("project")?.trim() || undefined;
+    const tagParam = url.searchParams.get("tag")?.trim() || undefined;
     const monthParam = url.searchParams.get("month")?.trim() || undefined;
     const includeSubagents = parseBoolParam(
       url.searchParams.get("includeSubagents"),
@@ -757,6 +806,8 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
         )
       : undefined;
 
+    const requiredTags = tagParam ? normalizeTags(tagParam.split(",")) : [];
+
     const projectLower = projectParam?.toLowerCase();
     const projectExact = Boolean(
       projectLower && index.projectIdsLower.has(projectLower),
@@ -774,6 +825,14 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
       return m === monthParam || entry.updated_at.startsWith(monthParam);
     };
 
+    const matchesTags = (entry: ManifestEntry): boolean => {
+      if (requiredTags.length === 0) return true;
+      const eff = new Set(
+        mergeEffectiveTags(entry.tags, annMap.get(entry.id)?.tags),
+      );
+      return requiredTags.every((t) => eff.has(t));
+    };
+
     if (!q) {
       const filtered = index.entries.filter((e) => {
         if (!includeSubagents && e.lineage?.relation === "spawn") return false;
@@ -781,6 +840,7 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
         if (agentSet && !agentSet.has(e.agent.toLowerCase())) return false;
         if (!matchesProject(e)) return false;
         if (!matchesMonth(e)) return false;
+        if (!matchesTags(e)) return false;
         return true;
       });
 
@@ -793,13 +853,18 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
       }
 
       const slice = filtered.slice(offset, offset + limit);
-      const items: SessionListItem[] = slice.map((entry) => {
-        const star = starMap.get(entry.id);
+      const items: SessionListItem[] = slice.map((rawEntry) => {
+        const star = starMap.get(rawEntry.id);
+        const ann = annMap.get(rawEntry.id);
+        const entry = applyAnnotationToEntry(rawEntry, ann);
         return {
           ...entry,
-          subagent_count: index.subagentCountByParentId.get(entry.id) ?? 0,
+          subagent_count: index.subagentCountByParentId.get(rawEntry.id) ?? 0,
           starred: Boolean(star),
           ...(star ? { starred_at: star.starred_at } : {}),
+          ...(ann?.note ? { note: ann.note } : {}),
+          ...(ann?.title ? { custom_title: ann.title } : {}),
+          ...(ann?.title && rawEntry.title ? { original_title: rawEntry.title } : {}),
         };
       });
 
@@ -827,6 +892,7 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
       query: q,
       agent: agentParam,
       project: projectParam,
+      tag: tagParam,
       includeSubagents,
       starred: starredOnly,
       limit: Math.max(index.entries.length, 1),
@@ -856,6 +922,9 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
         subagent_count: index.subagentCountByParentId.get(hit.entry.id) ?? 0,
         starred: Boolean(star),
         ...(star ? { starred_at: star.starred_at } : {}),
+        ...(hit.note ? { note: hit.note } : {}),
+        ...(hit.custom_title ? { custom_title: hit.custom_title } : {}),
+        ...(hit.original_title ? { original_title: hit.original_title } : {}),
         snippets: hit.snippets,
         score: hit.score,
       };
@@ -941,18 +1010,36 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
     }
 
     const index = getManifestIndex();
+    const annMap = getAnnotationMap();
     const sessionId = r.projected.meta.id;
-    const parentId = r.projected.meta.lineage?.parent_id;
-    const parent = parentId ? (index.byId.get(parentId) ?? null) : null;
+    const annotation = annMap.get(sessionId) ?? null;
+    const annotatedSession = applyAnnotationToSession(
+      r.projected,
+      annotation ?? undefined,
+    );
+    const annotatedEntry = applyAnnotationToEntry(
+      r.entry,
+      annotation ?? undefined,
+    );
+
+    const parentId = annotatedSession.meta.lineage?.parent_id;
+    const rawParent = parentId ? (index.byId.get(parentId) ?? null) : null;
+    const parent = rawParent
+      ? applyAnnotationToEntry(rawParent, annMap.get(rawParent.id))
+      : null;
 
     const childMap = new Map<string, ManifestEntry>();
     for (const ch of index.childrenByParentId.get(sessionId) ?? []) {
-      if (ch.id !== sessionId) childMap.set(ch.id, ch);
+      if (ch.id !== sessionId) {
+        childMap.set(ch.id, applyAnnotationToEntry(ch, annMap.get(ch.id)));
+      }
     }
     for (const ev of r.originalEvents) {
       if (ev.type === "subagent_ref" && ev.child_id !== sessionId) {
         const ch = index.byId.get(ev.child_id);
-        if (ch) childMap.set(ch.id, ch);
+        if (ch) {
+          childMap.set(ch.id, applyAnnotationToEntry(ch, annMap.get(ch.id)));
+        }
       }
     }
     const children = Array.from(childMap.values()).sort((a, b) => {
@@ -962,18 +1049,261 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
 
     const star = getStarMap().get(sessionId);
     const payload: SessionDetailResponse = {
-      meta: r.projected.meta,
-      events: r.projected.events,
-      entry: r.entry,
+      meta: annotatedSession.meta,
+      events: annotatedSession.events,
+      entry: annotatedEntry,
       abs_path: r.abs_path,
       rel_path: r.entry.rel_path,
-      profile: r.projected.meta.profile,
+      profile: annotatedSession.meta.profile,
       starred: Boolean(star),
       ...(star ? { starred_at: star.starred_at } : {}),
+      annotation,
+      ...(r.entry.title ? { original_title: r.entry.title } : {}),
       parent,
       children,
     };
     sendJson(res, 200, payload);
+  }
+
+  async function handleSessionAnnotation(
+    rawId: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const id = decodeSegment(rawId);
+    if (!id || !id.trim()) {
+      sendJson(res, 400, { error: "Invalid session ID" });
+      return;
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        sendJson(res, 413, { error: err.message });
+        return;
+      }
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+
+    const patch: Parameters<typeof updateSessionAnnotation>[2] = {};
+    if ("title" in body) {
+      if (body.title !== null && typeof body.title !== "string") {
+        sendJson(res, 400, { error: `"title" must be a string or null` });
+        return;
+      }
+      patch.title = body.title;
+    }
+    if ("note" in body) {
+      if (body.note !== null && typeof body.note !== "string") {
+        sendJson(res, 400, { error: `"note" must be a string or null` });
+        return;
+      }
+      patch.note = body.note;
+    }
+    const parseStrArray = (val: unknown, field: string): string[] | null => {
+      if (!Array.isArray(val) || !val.every((x) => typeof x === "string")) {
+        sendJson(res, 400, { error: `"${field}" must be an array of strings` });
+        return null;
+      }
+      return val;
+    };
+    if ("tags" in body && body.tags !== undefined) {
+      const arr = parseStrArray(body.tags, "tags");
+      if (!arr) return;
+      patch.tags = arr;
+    }
+    if ("add_tags" in body && body.add_tags !== undefined) {
+      const arr = parseStrArray(body.add_tags, "add_tags");
+      if (!arr) return;
+      patch.addTags = arr;
+    }
+    if ("remove_tags" in body && body.remove_tags !== undefined) {
+      const arr = parseStrArray(body.remove_tags, "remove_tags");
+      if (!arr) return;
+      patch.removeTags = arr;
+    }
+
+    try {
+      const result = updateSessionAnnotation(vaultDir, id, patch);
+      cachedAnnotations = null;
+      const payload: AnnotationUpdateResponse = {
+        id: result.id,
+        ...(result.effective_title ? { title: result.effective_title } : {}),
+        ...(result.original_title ? { original_title: result.original_title } : {}),
+        ...(result.custom_title ? { custom_title: result.custom_title } : {}),
+        ...(result.note ? { note: result.note } : {}),
+        tags: result.effective_tags,
+        annotation: result.annotation,
+        updated_at: result.updated_at,
+      };
+      sendJson(res, 200, payload);
+    } catch (err) {
+      if (err instanceof VaultLockError) {
+        sendJson(res, 409, { error: err.message, in_progress: true });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("No session matching")) {
+        sendJson(res, 404, { error: msg });
+        return;
+      }
+      if (msg.startsWith("Ambiguous session prefix")) {
+        sendJson(res, 409, { error: msg });
+        return;
+      }
+      sendJson(res, 500, { error: msg });
+    }
+  }
+
+  async function handleSessionHandoff(
+    rawId: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const id = decodeSegment(rawId);
+    if (!id || !id.trim()) {
+      sendJson(res, 400, { error: "Invalid session ID" });
+      return;
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        sendJson(res, 413, { error: err.message });
+        return;
+      }
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+
+    const formatRaw =
+      typeof body.format === "string" ? body.format.trim().toLowerCase() : "md";
+    if (formatRaw !== "md" && formatRaw !== "markdown" && formatRaw !== "jsonl") {
+      sendJson(res, 400, {
+        error: `Unsupported format "${formatRaw}". Expected "md" or "jsonl".`,
+      });
+      return;
+    }
+    const format: "md" | "jsonl" = formatRaw === "jsonl" ? "jsonl" : "md";
+
+    const profile =
+      typeof body.profile === "string" && body.profile.trim()
+        ? body.profile.trim()
+        : undefined;
+    const turns =
+      typeof body.turns === "string" && body.turns.trim()
+        ? body.turns.trim()
+        : undefined;
+    let eids: string[] | undefined;
+    if ("eids" in body && body.eids !== undefined) {
+      if (!Array.isArray(body.eids) || !body.eids.every((x) => typeof x === "string")) {
+        sendJson(res, 400, { error: `"eids" must be an array of strings` });
+        return;
+      }
+      eids = body.eids;
+    }
+    const maxChars =
+      typeof body.max_chars === "number" && Number.isFinite(body.max_chars) && body.max_chars > 0
+        ? Math.floor(body.max_chars)
+        : undefined;
+    const maxTokens =
+      typeof body.max_tokens === "number" && Number.isFinite(body.max_tokens) && body.max_tokens > 0
+        ? Math.floor(body.max_tokens)
+        : undefined;
+    const checkGit =
+      typeof body.check_git === "boolean" ? body.check_git : true;
+
+    try {
+      const result = buildSessionHandoff(vaultDir, id, {
+        profile,
+        format,
+        turns,
+        eids,
+        maxChars,
+        maxTokens,
+        checkGit,
+      });
+      const payload: HandoffResponse = {
+        id: result.id,
+        content: result.content,
+        filename: result.filename,
+        format: result.format,
+        profile: result.profile,
+        total_turns: result.total_turns,
+        selected_turns: result.selected_turns,
+        selected_events: result.selected_events,
+        chars: result.chars,
+        approx_tokens: result.approx_tokens,
+        trimmed: result.trimmed,
+        original_chars: result.original_chars,
+        dropped_events: result.dropped_events,
+        trim_notes: result.trim_notes,
+        ...(result.git_drift ? { git_drift: result.git_drift } : {}),
+      };
+      sendJson(res, 200, payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("No session matching")) {
+        sendJson(res, 404, { error: msg });
+        return;
+      }
+      if (msg.startsWith("Ambiguous session prefix")) {
+        sendJson(res, 409, { error: msg });
+        return;
+      }
+      if (
+        msg.startsWith("Invalid turn") ||
+        msg.startsWith("Turn selector") ||
+        msg.startsWith("Selection matched 0") ||
+        msg.startsWith("Unknown retention profile")
+      ) {
+        sendJson(res, 400, { error: msg });
+        return;
+      }
+      sendJson(res, 500, { error: msg });
+    }
+  }
+
+  function handleSessionGitDrift(
+    rawId: string,
+    url: URL,
+    res: http.ServerResponse,
+  ): void {
+    const r = resolveAndProjectSession(rawId, undefined);
+    if (!r.ok) {
+      sendJson(res, r.status, { error: r.error });
+      return;
+    }
+    const turns = url.searchParams.get("turns")?.trim() || undefined;
+    const eidsRaw = url.searchParams.get("eids")?.trim() || undefined;
+    const eids = eidsRaw
+      ? eidsRaw
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+
+    try {
+      const targetSession =
+        turns || (eids && eids.length > 0)
+          ? sliceCanonicalSession(r.projected, { turns, eids }).session
+          : r.projected;
+      const report = checkGitDriftForSession(vaultDir, targetSession);
+      sendJson(res, 200, report);
+    } catch (err) {
+      sendJson(res, 400, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   function handleSessionStar(
@@ -1046,6 +1376,7 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
       const result = deleteSession(vaultDir, id);
       cachedIndex = null;
       cachedStars = null;
+      cachedAnnotations = null;
       const payload: DeleteSessionResponse = {
         id: result.target.id,
         deleted_ids: result.deleted.map((t) => t.id),
@@ -1088,23 +1419,90 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
     }
 
     const profileParam = url.searchParams.get("profile")?.trim() || undefined;
+    const turnsParam = url.searchParams.get("turns")?.trim() || undefined;
+    const eidsRaw = url.searchParams.get("eids")?.trim() || undefined;
+    const eidsList = eidsRaw
+      ? eidsRaw
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+    const maxCharsParam = url.searchParams.get("maxChars");
+    const maxTokensParam = url.searchParams.get("maxTokens");
+    const maxChars = maxCharsParam
+      ? parsePositiveInt(maxCharsParam, 0, 1, 10_000_000) || undefined
+      : undefined;
+    const maxTokens = maxTokensParam
+      ? parsePositiveInt(maxTokensParam, 0, 1, 2_500_000) || undefined
+      : undefined;
+    const checkGit = parseBoolParam(url.searchParams.get("checkGit"), false);
+    const isHandoff = parseBoolParam(url.searchParams.get("handoff"), false);
+
+    const isJsonl = formatRaw === "jsonl";
+    const contentType = isJsonl
+      ? "application/x-ndjson; charset=utf-8"
+      : "text/markdown; charset=utf-8";
+
+    if (
+      isHandoff ||
+      turnsParam !== undefined ||
+      (eidsList && eidsList.length > 0) ||
+      maxChars !== undefined ||
+      maxTokens !== undefined ||
+      checkGit
+    ) {
+      const id = decodeSegment(rawId);
+      if (!id || !id.trim()) {
+        sendJson(res, 400, { error: "Invalid session ID" });
+        return;
+      }
+      try {
+        const result = buildSessionHandoff(vaultDir, id, {
+          profile: profileParam,
+          format: isJsonl ? "jsonl" : "md",
+          turns: turnsParam,
+          eids: eidsList,
+          maxChars,
+          maxTokens,
+          checkGit,
+        });
+        const download = parseBoolParam(url.searchParams.get("download"), false);
+        const disposition = `${download ? "attachment" : "inline"}; filename="${result.filename}"`;
+        sendText(res, 200, contentType, result.content, req.method, {
+          "Content-Disposition": disposition,
+          "Cache-Control": "no-store",
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = msg.startsWith("No session matching")
+          ? 404
+          : msg.startsWith("Ambiguous session prefix")
+            ? 409
+            : 400;
+        sendJson(res, status, { error: msg });
+      }
+      return;
+    }
+
     const r = resolveAndProjectSession(rawId, profileParam);
     if (!r.ok) {
       sendJson(res, r.status, { error: r.error });
       return;
     }
 
-    const isJsonl = formatRaw === "jsonl";
+    const ann = getAnnotationMap().get(r.projected.meta.id);
+    const annotated = applyAnnotationToSession(r.projected, ann);
     const output = isJsonl
-      ? serializeCanonicalJsonl(r.projected)
-      : exportToMarkdown(r.projected);
-    const contentType = isJsonl
-      ? "application/x-ndjson; charset=utf-8"
-      : "text/markdown; charset=utf-8";
+      ? serializeCanonicalJsonl(annotated)
+      : exportToMarkdown(annotated, {
+          title: ann?.title ?? annotated.meta.title,
+          note: ann?.note,
+          tags: mergeEffectiveTags(annotated.meta.tags, ann?.tags),
+        });
     const ext = isJsonl ? "jsonl" : "md";
 
-    const safeId = r.projected.meta.id.replace(/[^A-Za-z0-9._-]/g, "_");
-    const safeProfile = r.projected.meta.profile.replace(
+    const safeId = annotated.meta.id.replace(/[^A-Za-z0-9._-]/g, "_");
+    const safeProfile = annotated.meta.profile.replace(
       /[^A-Za-z0-9._-]/g,
       "_",
     );
@@ -1333,6 +1731,61 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
           405,
           { error: "Method not allowed" },
           { Allow: "PUT, POST, DELETE, OPTIONS" },
+        );
+        return;
+      }
+
+      const annMatch = /^\/api\/sessions\/([^/]+)\/annotation$/.exec(pathname);
+      if (annMatch) {
+        if (method === "PATCH" || method === "PUT" || method === "POST") {
+          const csrfErr = validateMutatingRequest(req, boundHost);
+          if (csrfErr) {
+            sendJson(res, 403, { error: csrfErr });
+            return;
+          }
+          await handleSessionAnnotation(annMatch[1]!, req, res);
+          return;
+        }
+        sendJson(
+          res,
+          405,
+          { error: "Method not allowed" },
+          { Allow: "PATCH, PUT, POST, OPTIONS" },
+        );
+        return;
+      }
+
+      const handoffMatch = /^\/api\/sessions\/([^/]+)\/handoff$/.exec(pathname);
+      if (handoffMatch) {
+        if (method === "POST") {
+          const csrfErr = validateMutatingRequest(req, boundHost);
+          if (csrfErr) {
+            sendJson(res, 403, { error: csrfErr });
+            return;
+          }
+          await handleSessionHandoff(handoffMatch[1]!, req, res);
+          return;
+        }
+        sendJson(
+          res,
+          405,
+          { error: "Method not allowed" },
+          { Allow: "POST, OPTIONS" },
+        );
+        return;
+      }
+
+      const gitDriftMatch = /^\/api\/sessions\/([^/]+)\/git-drift$/.exec(pathname);
+      if (gitDriftMatch) {
+        if (method === "GET") {
+          handleSessionGitDrift(gitDriftMatch[1]!, url, res);
+          return;
+        }
+        sendJson(
+          res,
+          405,
+          { error: "Method not allowed" },
+          { Allow: "GET, OPTIONS" },
         );
         return;
       }

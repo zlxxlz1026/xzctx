@@ -169,7 +169,7 @@ export const TurnGroupView: React.FC<TurnGroupViewProps> = React.memo(
         data-selected={turnSelected}
       >
         {seam.mode === "range" && seam.renderTurnGutter && (
-          <div className="event-gutter">{seam.renderTurnGutter(turn)}</div>
+          <div className="turn-gutter">{seam.renderTurnGutter(turn)}</div>
         )}
         {renderBlockList(turn.blocks, {
           turnIndex: turn.turnIndex,
