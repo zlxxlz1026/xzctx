@@ -12,6 +12,7 @@ import {
   type StarRecord,
 } from "@xzctx/contract";
 import {
+  VaultLockError,
   collectSessions,
   deleteSession,
   findSessions,
@@ -77,6 +78,87 @@ const MIME_TYPES: Record<string, string> = {
 
 const LOOPBACK_ORIGIN_RE =
   /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+
+const LOOPBACK_HOST_HEADER_RE =
+  /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return (
+    normalized === "127.0.0.1" ||
+    normalized === "localhost" ||
+    normalized === "::1" ||
+    normalized === "[::1]"
+  );
+}
+
+function isOriginAllowed(
+  origin: string,
+  boundHost: string,
+  requestHostHeader?: string,
+): boolean {
+  if (LOOPBACK_ORIGIN_RE.test(origin)) return true;
+  if (isLoopbackHost(boundHost)) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const originHost = parsed.host.toLowerCase();
+    const reqHost = requestHostHeader?.trim().toLowerCase();
+    if (reqHost && originHost === reqHost) return true;
+    return parsed.hostname.toLowerCase() === boundHost.trim().toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Guard all state-mutating API endpoints (POST/PUT/DELETE) against cross-site
+ * request forgery (CSRF) and DNS rebinding from untrusted browser origins.
+ */
+function validateMutatingRequest(
+  req: http.IncomingMessage,
+  boundHost: string,
+): string | null {
+  const secFetchSite = req.headers["sec-fetch-site"];
+  if (
+    typeof secFetchSite === "string" &&
+    secFetchSite.trim().toLowerCase() === "cross-site"
+  ) {
+    return "Forbidden: cross-site mutating request blocked";
+  }
+
+  const hostHeader = req.headers.host;
+  if (
+    isLoopbackHost(boundHost) &&
+    typeof hostHeader === "string" &&
+    hostHeader.trim() &&
+    !LOOPBACK_HOST_HEADER_RE.test(hostHeader.trim())
+  ) {
+    return `Forbidden: invalid Host header "${hostHeader}" for loopback server`;
+  }
+
+  const origin = req.headers.origin;
+  if (typeof origin === "string" && origin.trim()) {
+    if (!isOriginAllowed(origin.trim(), boundHost, hostHeader)) {
+      return `Forbidden: untrusted Origin "${origin}"`;
+    }
+    return null;
+  }
+
+  const referer = req.headers.referer;
+  if (typeof referer === "string" && referer.trim()) {
+    try {
+      const refOrigin = new URL(referer).origin;
+      if (!isOriginAllowed(refOrigin, boundHost, hostHeader)) {
+        return `Forbidden: untrusted Referer origin "${refOrigin}"`;
+      }
+    } catch {
+      return "Forbidden: malformed Referer header";
+    }
+  }
+
+  return null;
+}
 
 interface ManifestIndex {
   fingerprint: string | null;
@@ -427,6 +509,7 @@ interface WebAppCore {
 
 function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
   const vaultDir = resolveVaultDir(opts.vaultDir);
+  const boundHost = opts.host ?? DEFAULT_HOST;
   const resolvedClientDir = path.resolve(opts.clientDir ?? DEFAULT_CLIENT_DIR);
   const collectImpl = opts.collectFn ?? collectSessions;
 
@@ -924,6 +1007,10 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
         sendJson(res, 200, payload);
       }
     } catch (err) {
+      if (err instanceof VaultLockError) {
+        sendJson(res, 409, { error: err.message, in_progress: true });
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.startsWith("No session matching")) {
         sendJson(res, 404, { error: msg });
@@ -967,6 +1054,10 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
       };
       sendJson(res, 200, payload);
     } catch (err) {
+      if (err instanceof VaultLockError) {
+        sendJson(res, 409, { error: err.message, in_progress: true });
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.startsWith("No session matching")) {
         sendJson(res, 404, { error: msg });
@@ -1084,6 +1175,10 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
       const report = await runCollectExclusive({ agent, profile, force });
       sendJson(res, 200, report);
     } catch (err) {
+      if (err instanceof VaultLockError) {
+        sendJson(res, 409, { error: err.message, in_progress: true });
+        return;
+      }
       sendJson(res, 500, {
         error: err instanceof Error ? err.message : String(err),
       });
@@ -1213,18 +1308,24 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
           sendJson(res, 405, { error: "Method not allowed" }, { Allow: "POST, OPTIONS" });
           return;
         }
+        const csrfErr = validateMutatingRequest(req, boundHost);
+        if (csrfErr) {
+          sendJson(res, 403, { error: csrfErr });
+          return;
+        }
         await handleCollect(url, req, res);
         return;
       }
 
       const starMatch = /^\/api\/sessions\/([^/]+)\/star$/.exec(pathname);
       if (starMatch) {
-        if (method === "PUT" || method === "POST") {
-          handleSessionStar(starMatch[1]!, true, res);
-          return;
-        }
-        if (method === "DELETE") {
-          handleSessionStar(starMatch[1]!, false, res);
+        if (method === "PUT" || method === "POST" || method === "DELETE") {
+          const csrfErr = validateMutatingRequest(req, boundHost);
+          if (csrfErr) {
+            sendJson(res, 403, { error: csrfErr });
+            return;
+          }
+          handleSessionStar(starMatch[1]!, method !== "DELETE", res);
           return;
         }
         sendJson(
@@ -1258,6 +1359,11 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
           return;
         }
         if (method === "DELETE") {
+          const csrfErr = validateMutatingRequest(req, boundHost);
+          if (csrfErr) {
+            sendJson(res, 403, { error: csrfErr });
+            return;
+          }
           handleSessionDelete(detailMatch[1]!, res);
           return;
         }
@@ -1383,6 +1489,12 @@ export async function startWebServer(
   }
 
   const url = `http://${formatHostForUrl(host)}:${boundPort}`;
+  if (!isLoopbackHost(host)) {
+    process.stderr.write(
+      `⚠ Warning: xzctx web is bound to non-loopback host "${host}" without authentication.\n` +
+        `  Anyone reachable on this network can read, star, or delete sessions in ${vaultDir}.\n`,
+    );
+  }
   if (opts.syncOnStart) {
     core.triggerBackgroundSync();
   }

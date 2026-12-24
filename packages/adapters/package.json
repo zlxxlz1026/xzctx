@@ -1,6 +1,6 @@
 {
   "name": "@xzctx/adapters",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pure TypeScript read-only session adapters for xzcode, pi, claude-code, codex, antigravity, and cursor",
   "license": "MIT",
   "type": "module",

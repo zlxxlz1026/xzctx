@@ -2,6 +2,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  CONTRACT_VERSION,
+  VaultConfigSchema,
   mergeCanonicalJsonl,
   mergeStarsJsonl,
   mergeTombstonesJsonl,
@@ -9,13 +11,19 @@ import {
   serializeCanonicalJsonl,
   serializeStarsJsonl,
   serializeTombstonesJsonl,
+  type VaultConfig,
 } from "@xzctx/contract";
+import { auditVault } from "./audit.js";
 import {
   loadDeviceConfig,
   resolveVaultDir,
   writeFileAtomic,
 } from "./config.js";
-import { rebuildManifest } from "./manifest.js";
+import { withVaultLockSync } from "./lock.js";
+import {
+  deduplicateVaultSessionFiles,
+  rebuildManifest,
+} from "./manifest.js";
 import { loadTombstoneLookup, reconcileTombstones } from "./tombstones.js";
 
 const TRACKED_VAULT_PATHS = [
@@ -30,6 +38,8 @@ export interface SyncOptions {
   vaultDir?: string;
   noPush?: boolean;
   dryRun?: boolean;
+  /** Skip pre-push secret audit guard (escape hatch when false positives occur). */
+  forcePushSecrets?: boolean;
 }
 
 export interface SyncResult {
@@ -38,6 +48,7 @@ export interface SyncResult {
   commit_message?: string;
   pulled: boolean;
   conflicts_auto_merged: string[];
+  deduplicated_sessions?: string[];
   pushed: boolean;
   manifest_sessions: number;
 }
@@ -50,7 +61,10 @@ function git(cwd: string, args: string[]): string {
   }).trim();
 }
 
-function tryGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
+function tryGit(
+  cwd: string,
+  args: string[],
+): { ok: boolean; stdout: string; stderr: string } {
   try {
     const stdout = execFileSync("git", args, {
       cwd,
@@ -77,6 +91,14 @@ function getCurrentBranch(vaultDir: string): string {
   return res.ok && res.stdout && res.stdout !== "HEAD" ? res.stdout : "main";
 }
 
+function isMissingRemoteBranchError(stderr: string): boolean {
+  return (
+    /couldn't find remote ref/i.test(stderr) ||
+    /remote branch .* not found/i.test(stderr) ||
+    /no such ref was fetched/i.test(stderr)
+  );
+}
+
 function readGitStage(
   vaultDir: string,
   stage: 1 | 2 | 3,
@@ -93,13 +115,67 @@ function readGitStage(
   }
 }
 
-function conflictResolutionPriority(rel: string): number {
-  if (rel === "tombstones.jsonl") return 0;
-  if (rel === "stars.jsonl") return 1;
-  return 2;
+function mergeVaultJson(oursText: string, theirsText: string): string {
+  const parseSafe = (raw: string): VaultConfig => {
+    try {
+      return VaultConfigSchema.parse(JSON.parse(raw));
+    } catch {
+      return {
+        schema_version: CONTRACT_VERSION,
+        default_profile: "default",
+        profiles: {},
+        redact_patterns: [],
+        redact_literals: [],
+      };
+    }
+  };
+  const ours = parseSafe(oursText);
+  const theirs = parseSafe(theirsText);
+  const merged: VaultConfig = {
+    schema_version: CONTRACT_VERSION,
+    default_profile:
+      ours.default_profile !== "default"
+        ? ours.default_profile
+        : theirs.default_profile,
+    profiles: { ...theirs.profiles, ...ours.profiles },
+    redact_patterns: Array.from(
+      new Set([...theirs.redact_patterns, ...ours.redact_patterns]),
+    ),
+    redact_literals: Array.from(
+      new Set([...theirs.redact_literals, ...ours.redact_literals]),
+    ),
+  };
+  return `${JSON.stringify(merged, null, 2)}\n`;
 }
 
-function autoResolveJsonlConflicts(vaultDir: string): string[] {
+function mergeGitignore(oursText: string, theirsText: string): string {
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const src of [theirsText, oursText]) {
+    for (const raw of src.split(/\r?\n/)) {
+      const line = raw.trimEnd();
+      if (!line) continue;
+      if (!seen.has(line)) {
+        seen.add(line);
+        lines.push(line);
+      }
+    }
+  }
+  if (!seen.has(".local/")) {
+    lines.push(".local/");
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function conflictResolutionPriority(rel: string): number {
+  if (rel === ".gitignore") return 0;
+  if (rel === "vault.json") return 1;
+  if (rel === "tombstones.jsonl") return 2;
+  if (rel === "stars.jsonl") return 3;
+  return 4;
+}
+
+function autoResolveConflicts(vaultDir: string): string[] {
   const unmerged = git(vaultDir, ["diff", "--name-only", "--diff-filter=U"])
     .split(/\r?\n/)
     .map((s) => s.trim())
@@ -108,6 +184,24 @@ function autoResolveJsonlConflicts(vaultDir: string): string[] {
 
   const resolved: string[] = [];
   for (const rel of unmerged) {
+    if (rel === "vault.json") {
+      const ours = readGitStage(vaultDir, 2, rel) ?? "{}";
+      const theirs = readGitStage(vaultDir, 3, rel) ?? "{}";
+      writeFileAtomic(path.join(vaultDir, rel), mergeVaultJson(ours, theirs));
+      git(vaultDir, ["add", "--", rel]);
+      resolved.push(rel);
+      continue;
+    }
+
+    if (rel === ".gitignore") {
+      const ours = readGitStage(vaultDir, 2, rel) ?? "";
+      const theirs = readGitStage(vaultDir, 3, rel) ?? "";
+      writeFileAtomic(path.join(vaultDir, rel), mergeGitignore(ours, theirs));
+      git(vaultDir, ["add", "--", rel]);
+      resolved.push(rel);
+      continue;
+    }
+
     if (!rel.endsWith(".jsonl")) {
       throw new Error(
         `Non-JSONL Git conflict in "${rel}" requires manual resolution.`,
@@ -205,8 +299,29 @@ function autoResolveJsonlConflicts(vaultDir: string): string[] {
   return resolved;
 }
 
-export function syncVault(opts: SyncOptions = {}): SyncResult {
-  const vaultDir = resolveVaultDir(opts.vaultDir);
+function getPendingPushSessionFiles(
+  vaultDir: string,
+  branch: string,
+  hasUpstreamBranch: boolean,
+): string[] {
+  const res = hasUpstreamBranch
+    ? tryGit(vaultDir, [
+        "diff",
+        "--name-only",
+        "--diff-filter=ACMR",
+        `origin/${branch}..HEAD`,
+        "--",
+        "sessions",
+      ])
+    : tryGit(vaultDir, ["ls-files", "--", "sessions"]);
+  if (!res.ok || !res.stdout) return [];
+  return res.stdout
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) => s.endsWith(".jsonl"));
+}
+
+function runSyncUnlocked(vaultDir: string, opts: SyncOptions): SyncResult {
   if (!fs.existsSync(path.join(vaultDir, ".git"))) {
     throw new Error(
       `Vault at ${vaultDir} is not a Git repository. Run "xzctx init" first.`,
@@ -230,6 +345,7 @@ export function syncVault(opts: SyncOptions = {}): SyncResult {
   let pulled = false;
   let pushed = false;
   const conflictsMerged: string[] = [];
+  const deduplicatedSessions: string[] = [];
 
   if (dirtyLines.length > 0 && !opts.dryRun) {
     const added = dirtyLines.filter((l) => l.startsWith("??") || l.startsWith("A")).length;
@@ -256,46 +372,117 @@ export function syncVault(opts: SyncOptions = {}): SyncResult {
   if (hasRemoteOrigin(vaultDir) && !opts.dryRun) {
     const branch = getCurrentBranch(vaultDir);
     const fetchRes = tryGit(vaultDir, ["fetch", "origin", branch]);
+    if (!fetchRes.ok && !isMissingRemoteBranchError(fetchRes.stderr)) {
+      throw new Error(
+        `Git fetch from origin/${branch} failed: ${fetchRes.stderr || "check network or remote credentials"}`,
+      );
+    }
+
     const hasUpstreamBranch =
       fetchRes.ok &&
       tryGit(vaultDir, ["rev-parse", "--verify", `origin/${branch}`]).ok;
 
     if (hasUpstreamBranch) {
-      const mergeRes = tryGit(vaultDir, [
+      let mergeRes = tryGit(vaultDir, [
         "merge",
         "--no-edit",
         `origin/${branch}`,
       ]);
-      if (!mergeRes.ok) {
-        const autoMerged = autoResolveJsonlConflicts(vaultDir);
-        conflictsMerged.push(...autoMerged);
-        const rec = reconcileTombstones(vaultDir);
-        for (const rel of rec.removed_paths) {
-          git(vaultDir, ["rm", "-f", "--ignore-unmatch", "--", rel]);
-        }
-        if (rec.removed_stars > 0 && fs.existsSync(path.join(vaultDir, "stars.jsonl"))) {
-          git(vaultDir, ["add", "--", "stars.jsonl"]);
-        }
-        git(vaultDir, [
-          "commit",
-          "-m",
-          `sync(${deviceCfg.device_id}): semantic merge ${autoMerged.length} jsonl session(s)`,
+      if (
+        !mergeRes.ok &&
+        /unrelated histories/i.test(mergeRes.stderr)
+      ) {
+        mergeRes = tryGit(vaultDir, [
+          "merge",
+          "--no-edit",
+          "--allow-unrelated-histories",
+          `origin/${branch}`,
         ]);
-      } else {
-        const rec = reconcileTombstones(vaultDir);
-        if (rec.removed_paths.length > 0 || rec.removed_stars > 0) {
+      }
+
+      if (!mergeRes.ok) {
+        try {
+          const autoMerged = autoResolveConflicts(vaultDir);
+          conflictsMerged.push(...autoMerged);
+
+          const rec = reconcileTombstones(vaultDir);
           for (const rel of rec.removed_paths) {
             git(vaultDir, ["rm", "-f", "--ignore-unmatch", "--", rel]);
           }
-          if (rec.removed_stars > 0 && fs.existsSync(path.join(vaultDir, "stars.jsonl"))) {
+          if (
+            rec.removed_stars > 0 &&
+            fs.existsSync(path.join(vaultDir, "stars.jsonl"))
+          ) {
+            git(vaultDir, ["add", "--", "stars.jsonl"]);
+          }
+
+          const dedup = deduplicateVaultSessionFiles(vaultDir);
+          deduplicatedSessions.push(...dedup.merged_ids);
+          for (const rel of dedup.kept_paths) {
+            git(vaultDir, ["add", "--", rel]);
+          }
+          for (const rel of dedup.removed_paths) {
+            git(vaultDir, ["rm", "-f", "--ignore-unmatch", "--", rel]);
+          }
+
+          const stillUnmerged = git(vaultDir, [
+            "diff",
+            "--name-only",
+            "--diff-filter=U",
+          ]);
+          if (stillUnmerged) {
+            throw new Error(`Unresolved merge conflicts remain:\n${stillUnmerged}`);
+          }
+
+          if (fs.existsSync(path.join(vaultDir, ".git", "MERGE_HEAD"))) {
+            git(vaultDir, [
+              "commit",
+              "-m",
+              `sync(${deviceCfg.device_id}): semantic merge ${autoMerged.length} file(s)`,
+            ]);
+          }
+        } catch (err) {
+          // Never leave MERGE_HEAD wedged on an unresolvable merge failure
+          if (fs.existsSync(path.join(vaultDir, ".git", "MERGE_HEAD"))) {
+            tryGit(vaultDir, ["merge", "--abort"]);
+          }
+          throw err;
+        }
+      } else {
+        const rec = reconcileTombstones(vaultDir);
+        const dedup = deduplicateVaultSessionFiles(vaultDir);
+        deduplicatedSessions.push(...dedup.merged_ids);
+
+        if (
+          rec.removed_paths.length > 0 ||
+          rec.removed_stars > 0 ||
+          dedup.removed_paths.length > 0
+        ) {
+          for (const rel of [...rec.removed_paths, ...dedup.removed_paths]) {
+            git(vaultDir, ["rm", "-f", "--ignore-unmatch", "--", rel]);
+          }
+          for (const rel of dedup.kept_paths) {
+            git(vaultDir, ["add", "--", rel]);
+          }
+          if (
+            rec.removed_stars > 0 &&
+            fs.existsSync(path.join(vaultDir, "stars.jsonl"))
+          ) {
             git(vaultDir, ["add", "--", "stars.jsonl"]);
           }
           const stagedRec = tryGit(vaultDir, ["diff", "--cached", "--quiet"]);
           if (!stagedRec.ok) {
+            const notes: string[] = [];
+            if (rec.removed_paths.length > 0) {
+              notes.push(`${rec.removed_paths.length} tombstoned`);
+            }
+            if (dedup.merged_ids.length > 0) {
+              notes.push(`${dedup.merged_ids.length} deduplicated`);
+            }
             git(vaultDir, [
               "commit",
               "-m",
-              `sync(${deviceCfg.device_id}): reconcile ${rec.removed_paths.length} tombstoned session(s)`,
+              `sync(${deviceCfg.device_id}): reconcile ${notes.join(", ") || "vault state"}`,
             ]);
           }
         }
@@ -306,6 +493,26 @@ export function syncVault(opts: SyncOptions = {}): SyncResult {
     if (!opts.noPush) {
       const hasCommits = tryGit(vaultDir, ["rev-parse", "--verify", "HEAD"]).ok;
       if (hasCommits) {
+        if (!opts.forcePushSecrets) {
+          const pendingFiles = getPendingPushSessionFiles(
+            vaultDir,
+            branch,
+            hasUpstreamBranch,
+          );
+          if (pendingFiles.length > 0) {
+            const audit = auditVault({ vaultDir, files: pendingFiles });
+            if (audit.high_count > 0) {
+              const preview = audit.findings
+                .filter((f) => f.severity === "high")
+                .slice(0, 5)
+                .map((f) => `  - ${f.rel_path}:${f.line} [${f.rule}] ${f.sample}`)
+                .join("\n");
+              throw new Error(
+                `Pre-push secret audit blocked push (${audit.high_count} high-confidence secret finding(s)):\n${preview}\nRun "xzctx audit" to inspect, re-collect with updated redaction rules, or pass "--force-push-secrets" to override.`,
+              );
+            }
+          }
+        }
         git(vaultDir, ["push", "-u", "origin", branch]);
         pushed = true;
       }
@@ -319,7 +526,20 @@ export function syncVault(opts: SyncOptions = {}): SyncResult {
     commit_message: commitMessage,
     pulled,
     conflicts_auto_merged: conflictsMerged,
+    ...(deduplicatedSessions.length > 0
+      ? { deduplicated_sessions: deduplicatedSessions }
+      : {}),
     pushed,
     manifest_sessions: manifestEntries.length,
   };
+}
+
+export function syncVault(opts: SyncOptions = {}): SyncResult {
+  const vaultDir = resolveVaultDir(opts.vaultDir);
+  if (opts.dryRun) {
+    return runSyncUnlocked(vaultDir, opts);
+  }
+  return withVaultLockSync(vaultDir, "sync", () =>
+    runSyncUnlocked(vaultDir, opts),
+  );
 }

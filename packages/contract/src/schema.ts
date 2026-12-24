@@ -221,6 +221,7 @@ export const ManifestEntrySchema = z.object({
   updated_at: z.string(),
   rel_path: z.string(),
   file_bytes: z.number().int().nonnegative(),
+  file_mtime_ms: z.number().nonnegative().optional(),
 });
 export type ManifestEntry = z.infer<typeof ManifestEntrySchema>;
 
@@ -228,6 +229,10 @@ export const VaultConfigSchema = z.object({
   schema_version: z.literal(CONTRACT_VERSION),
   default_profile: z.string().default("default"),
   profiles: z.record(RetentionProfileSchema).default({}),
+  /** Optional user-defined regex strings scrubbed by sanitizer & checked by `xzctx audit`. */
+  redact_patterns: z.array(z.string()).default([]),
+  /** Optional exact sensitive strings (internal hosts, tokens, org slugs) scrubbed verbatim. */
+  redact_literals: z.array(z.string()).default([]),
 });
 export type VaultConfig = z.infer<typeof VaultConfigSchema>;
 
@@ -259,6 +264,8 @@ export interface NativeSessionRef {
   source_path: string;
   mtime_ms: number;
   size_bytes: number;
+  /** Optional content/row fingerprint (e.g. SQLite rowid+count) for incremental change detection without distorting mtime_ms. */
+  fingerprint?: string;
   /** Optional hint when the native ID is only unique per device (e.g. small integer). */
   is_local_id?: boolean;
   /** Optional pre-discovered parent native ID (e.g. folder-nested subagent). */
@@ -410,6 +417,9 @@ export interface SessionAdapter {
   readonly agent: string;
   discover(opts?: DiscoverOptions): AsyncIterable<NativeSessionRef>;
   extract(ref: NativeSessionRef): Promise<RawExtractedSession | null>;
+  /** Optional lifecycle hooks for reusing read-only handles (e.g. SQLite) during a batch collection pass. */
+  open?(): Promise<void> | void;
+  close?(): Promise<void> | void;
   /** Optional probe to detect unrecognized file extensions (e.g. .jsonl.zst) in native dirs. */
   probeUnrecognizedFiles?(opts?: DiscoverOptions): Promise<string[]>;
 }

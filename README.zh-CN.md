@@ -57,7 +57,7 @@
 
 ## 快速上手
 
-需要 **Node.js >= 22.5**（使用内置 `node:sqlite` 与 zstd，无需任何 C++ 原生编译）。
+需要 **Node.js >= 22.15**（使用内置 `node:sqlite` 与 zstd，无需任何 C++ 原生编译）。
 
 ```bash
 # 1. 克隆、安装依赖并构建
@@ -87,13 +87,14 @@ xzctx web
 ## 常用命令一览
 
 ```bash
-# 采集与格式体检
+# 采集与安全/格式体检
 xzctx collect [--agent codex,claude-code] [--force] [--dry-run] [--strict]
 xzctx doctor [--sample 10] [--strict]      # 抽检各家原生格式是否漂移（--strict 遇 error 退出码 2）
+xzctx audit [--staged] [--strict]          # 扫描会话库中疑似泄漏的密钥、自定义脱敏词或本机路径
 xzctx stats [--json]                       # 按 Agent 统计会话数与占用空间
 
 # 检索与上下文交接
-xzctx find "oauth mutex" --limit 10        # 元数据 + 全文搜索（装有 ripgrep 时自动加速）
+xzctx find "oauth mutex" --since 7d        # 元数据 + 语义全文搜索（装有 ripgrep 时自动加速）
 xzctx find --starred --paths               # 只列出星标会话的绝对路径
 xzctx find --sort turns --limit 10         # 按对话轮次倒序捞出最深度的长会话
 xzctx show <id> --profile slim --format md
@@ -109,7 +110,7 @@ xzctx restore <id> --collect               # 移除墓碑并从原生目录一�
 # Web 看板与跨设备 Git 同步
 xzctx web [--port 3456] [--no-open] [--no-sync]   # 别名：xzctx ui
 xzctx init --remote git@github.com:<你>/<私有会话仓库>.git
-xzctx sync [--no-push]                     # 提交、拉取、自动合并 JSONL 冲突并推送
+xzctx sync [--no-push] [--force-push-secrets]  # 提交、拉取、自动合并冲突、推送前密钥检查并推送
 ```
 
 > **隐私提示**：你的真实会话数据统一保存在独立的 `~/.xzctx`（或环境变量 `XZCTX_VAULT_DIR` 指定目录）中，与本项目源码完全隔离。跨设备同步时请务必绑定你自己的**私有（Private）Git 仓库**。

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   BUILTIN_PROFILES,
   buildSessionRelPath,
+  cleanSessionTitle,
   computeRelativeChildPath,
   computeSessionId,
   exportToMarkdown,
@@ -16,9 +17,11 @@ import {
   projectSession,
   redactSecrets,
   sanitizeSession,
+  scanSecrets,
   serializeCanonicalJsonl,
   serializeStarsJsonl,
   serializeTombstonesJsonl,
+  stripLocalHomePath,
   type RawExtractedSession,
   type StarRecord,
   type TombstoneRecord,
@@ -465,5 +468,172 @@ describe("@xzctx/contract sanitization & retention", () => {
       stars3Restar.map((r) => [r.id, r.starred_at]),
       [[s1.id, s1Newer.starred_at]],
     );
+  });
+
+  it("redacts expanded secrets (JWT, DSN, Basic Auth, Cookie, npm/hf/glpat/Stripe, Fernet), custom rules, Windows paths, checkpoint.data, and attachments", () => {
+    const fakeJwt =
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    const fakeFernet = "gAAAAABqbGtA" + "A1B2C3D4E5F6G7H8I9J0".repeat(3);
+
+    assert.equal(redactSecrets(`token=${fakeJwt}`), "token=[REDACTED_JWT]");
+    assert.equal(
+      redactSecrets("postgres://admin:super_secret_pw@db.internal:5432/app"),
+      "postgres://admin:[REDACTED]@db.internal:5432/app",
+    );
+    assert.equal(
+      redactSecrets("Authorization: Basic dXNlcjpzZWNyZXRwYXNzMTIz"),
+      "Authorization: Basic [REDACTED_BASIC_AUTH]",
+    );
+    // Must not falsely redact ordinary English prose after "Basic"
+    assert.equal(
+      redactSecrets("Basic authentication flow for users"),
+      "Basic authentication flow for users",
+    );
+    assert.equal(
+      redactSecrets("Cookie: session_id=abc1234567890xyz; theme=dark"),
+      "Cookie: [REDACTED_COOKIE]",
+    );
+    const fakeNpm = ["npm", "1234567890abcdefghijklmno"].join("_");
+    const fakeHf = ["hf", "1234567890abcdefghijklmno"].join("_");
+    const fakeGlpat = ["glpat", "1234567890abcdefghij"].join("-");
+    const fakeWhsec = ["whsec", "1234567890abcdefghijklmn"].join("_");
+    const fakeStripe = ["sk", "live", "1234567890abcdefghijklmn"].join("_");
+    const fakeGhp = ["ghp", "1234567890abcdefghijklmno"].join("_");
+
+    assert.equal(
+      redactSecrets(`${fakeNpm} ${fakeHf} ${fakeGlpat}`),
+      "[REDACTED_NPM_TOKEN] [REDACTED_HF_TOKEN] [REDACTED_GITLAB_TOKEN]",
+    );
+    assert.equal(
+      redactSecrets(`${fakeWhsec} ${fakeStripe}`),
+      "[REDACTED_STRIPE_KEY] [REDACTED_STRIPE_KEY]",
+    );
+    assert.equal(redactSecrets(fakeFernet), "[encrypted_payload_omitted]");
+
+    // Custom patterns and literals
+    const custom = {
+      literals: ["corp-secret-host.internal"],
+      patterns: ["INTERNAL_TOK_[A-Z0-9]{8}"],
+    };
+    assert.equal(
+      redactSecrets("call https://corp-secret-host.internal with INTERNAL_TOK_ABCD1234", custom),
+      "call https://[REDACTED_CUSTOM] with [REDACTED_CUSTOM]",
+    );
+    assert.ok(scanSecrets("INTERNAL_TOK_ABCD1234", custom).length === 1);
+
+    // Windows home path variants (raw backslash, JSON-escaped double backslash, forward slash)
+    assert.equal(
+      stripLocalHomePath(
+        String.raw`C:\Users\Alice\proj and C:\\Users\\Alice\\proj and C:/Users/Alice/proj`,
+        "C:\\Users\\Alice",
+      ),
+      "~\\proj and ~\\\\proj and ~/proj",
+    );
+
+    // Malformed git remote URL still strips embedded credentials
+    assert.equal(
+      normalizeGitRemoteUrl("https://alice:mysecretpass@bad host:99999/org/repo.git"),
+      "bad-host-99999/org/repo",
+    );
+
+    // checkpoint.data & user.attachments are redacted and home-stripped
+    const session = sanitizeSession(
+      {
+        agent: "codex",
+        native_id: "leak-check-1",
+        events: [
+          {
+            type: "user",
+            text: "Check attachment",
+            attachments: [
+              {
+                kind: "file",
+                name: `leak_${fakeJwt}.txt`,
+                path: "/Users/alice/private/secret.env",
+              },
+            ],
+          },
+          {
+            type: "checkpoint",
+            kind: "note",
+            text: "checkpoint text",
+            data: {
+              dsn: "postgres://u:pw123456@localhost/db",
+              nested: { token: fakeGhp, home: "/Users/alice/work" },
+            },
+          },
+          { type: "assistant", text: "Checked." },
+        ],
+      },
+      {
+        device: "mbp",
+        project_id: "github.com/alice/app",
+        homeDir: "/Users/alice",
+        customRedaction: custom,
+      },
+    );
+    assert.ok(session);
+    const jsonText = serializeCanonicalJsonl(session);
+    assert.equal(jsonText.includes(fakeJwt), false);
+    assert.equal(jsonText.includes("pw123456"), false);
+    assert.equal(jsonText.includes("ghp_1234567890"), false);
+    assert.equal(jsonText.includes("/Users/alice"), false);
+  });
+
+  it("produces insertion-invariant eids (both native_event_id and no-ID) without cross-type collisions, and cleans noisy titles", () => {
+    // Clean noisy titles
+    assert.equal(
+      cleanSessionTitle("<ide_opened_file>foo.ts</ide_opened_file>\n## Fix OAuth refresh\n> details"),
+      "Fix OAuth refresh",
+    );
+    assert.equal(
+      cleanSessionTitle("```ts\nconst x = 1;\n```\nActual prompt line"),
+      "const x = 1;",
+    );
+
+    // Single native_event_id emitting thinking + assistant + tool_call must get distinct eids
+    const sA = sanitizeSession(
+      {
+        agent: "antigravity",
+        native_id: "eid-stab-1",
+        events: [
+          { type: "user", native_event_id: "step_1", ts: "2026-12-23T10:00:01Z", text: "Hello" },
+          { type: "thinking", native_event_id: "step_2", ts: "2026-12-23T10:00:02Z", text: "Thinking..." },
+          { type: "assistant", native_event_id: "step_2", ts: "2026-12-23T10:00:02Z", text: "Answer" },
+          { type: "user", ts: "2026-12-23T10:01:00Z", text: "No-ID follow up" },
+        ],
+      },
+      { device: "mbp", project_id: "github.com/a/b" },
+    )!;
+    const eidsA = sA.events.map((e) => e.eid);
+    assert.equal(new Set(eidsA).size, 4, "All eids must be unique even when sharing native_event_id");
+
+    // Prepending an extra event at index 0 must NOT shift eids of the existing events!
+    const sB = sanitizeSession(
+      {
+        agent: "antigravity",
+        native_id: "eid-stab-1",
+        events: [
+          { type: "user", native_event_id: "step_0", ts: "2026-12-23T09:59:00Z", text: "Earlier inserted turn" },
+          { type: "user", native_event_id: "step_1", ts: "2026-12-23T10:00:01Z", text: "Hello" },
+          { type: "thinking", native_event_id: "step_2", ts: "2026-12-23T10:00:02Z", text: "Thinking..." },
+          { type: "assistant", native_event_id: "step_2", ts: "2026-12-23T10:00:02Z", text: "Answer" },
+          { type: "user", ts: "2026-12-23T10:01:00Z", text: "No-ID follow up" },
+        ],
+      },
+      { device: "mbp", project_id: "github.com/a/b" },
+    )!;
+
+    assert.deepEqual(
+      sB.events.slice(1).map((e) => e.eid),
+      eidsA,
+    );
+
+    // Merging sA and sB produces 5 events (zero duplicates!)
+    const merged = mergeCanonicalJsonl(
+      serializeCanonicalJsonl(sA),
+      serializeCanonicalJsonl(sB),
+    );
+    assert.equal(merged.events.length, 5);
   });
 });

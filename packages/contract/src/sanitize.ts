@@ -107,49 +107,225 @@ export function resolveProfile(
   throw new Error(`Unknown retention profile: "${key}"`);
 }
 
-// Deterministic high-signal secret patterns
-const SECRET_PATTERNS: Array<{ re: RegExp; replacement: string }> = [
+export interface CustomRedactionRules {
+  patterns?: string[];
+  literals?: string[];
+}
+
+export interface SecretPatternDef {
+  id: string;
+  severity: "high" | "medium";
+  re: RegExp;
+  replacement: string;
+}
+
+export interface SecretScanMatch {
+  rule: string;
+  severity: "high" | "medium";
+  sample: string;
+}
+
+// Deterministic high-signal secret & opaque-blob patterns
+const SECRET_PATTERNS: SecretPatternDef[] = [
   {
+    id: "private_key",
+    severity: "high",
     re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
     replacement: "[REDACTED_PRIVATE_KEY]",
   },
   {
+    id: "openai_anthropic_key",
+    severity: "high",
     re: /\b(sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,})\b/g,
     replacement: "[REDACTED_API_KEY]",
   },
   {
+    id: "stripe_key",
+    severity: "high",
+    re: /\b((?:sk_live|rk_live|whsec)_[A-Za-z0-9]{20,})\b/g,
+    replacement: "[REDACTED_STRIPE_KEY]",
+  },
+  {
+    id: "github_token",
+    severity: "high",
     re: /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
     replacement: "[REDACTED_GITHUB_TOKEN]",
   },
   {
-    re: /\b(AKIA[0-9A-Z]{16})\b/g,
+    id: "gitlab_token",
+    severity: "high",
+    re: /\b(glpat-[A-Za-z0-9_-]{20,})\b/g,
+    replacement: "[REDACTED_GITLAB_TOKEN]",
+  },
+  {
+    id: "npm_token",
+    severity: "high",
+    re: /\b(npm_[A-Za-z0-9]{20,})\b/g,
+    replacement: "[REDACTED_NPM_TOKEN]",
+  },
+  {
+    id: "hf_token",
+    severity: "high",
+    re: /\b(hf_[A-Za-z0-9]{20,})\b/g,
+    replacement: "[REDACTED_HF_TOKEN]",
+  },
+  {
+    id: "aws_access_key",
+    severity: "high",
+    re: /\b((?:AKIA|ASIA)[0-9A-Z]{16})\b/g,
     replacement: "[REDACTED_AWS_KEY]",
   },
   {
+    id: "aws_secret_key",
+    severity: "high",
+    re: /((?:aws\\?[_-]?secret\\?[_-]?access\\?[_-]?key|aws\\?[_-]?session\\?[_-]?token)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)(?!\[REDACTED|process\.env\.|\$\{?)([A-Za-z0-9/+=]{30,})((?:\\?["'])?)/gi,
+    replacement: "$1[REDACTED_AWS_SECRET]$3",
+  },
+  {
+    id: "google_api_key",
+    severity: "high",
     re: /\b(AIza[0-9A-Za-z_-]{35})\b/g,
     replacement: "[REDACTED_GOOGLE_KEY]",
   },
   {
+    id: "slack_token",
+    severity: "high",
     re: /\b(xox[baprs]-[0-9A-Za-z-]{10,})\b/g,
     replacement: "[REDACTED_SLACK_TOKEN]",
   },
   {
+    id: "jwt",
+    severity: "high",
+    re: /(?<![A-Za-z0-9])(eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED_JWT]",
+  },
+  {
+    id: "db_dsn",
+    severity: "high",
+    re: /(\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|mssql):\/\/[^:\s/@"']+:)(?!\[REDACTED)([^@\s"'\\]+)(@)/gi,
+    replacement: "$1[REDACTED]$3",
+  },
+  {
+    id: "basic_auth",
+    severity: "high",
+    re: /(Authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*Basic\s+)(?!\[REDACTED)([A-Za-z0-9+/]{12,}={0,2})\b/gi,
+    replacement: "$1[REDACTED_BASIC_AUTH]",
+  },
+  {
+    id: "cookie_header",
+    severity: "high",
+    re: /((?:(?:^|[\r\n])\s*|["'])(?:Set-)?Cookie(?:["'])?\s*[:=]\s*["']?)(?!\[REDACTED)(?=[^\r\n"']*=)([^\r\n"']{16,})/gi,
+    replacement: "$1[REDACTED_COOKIE]",
+  },
+  {
+    id: "bearer_token",
+    severity: "high",
     re: /(Bearer\s+)(?!\[REDACTED)([A-Za-z0-9._~+/=-]{16,})/gi,
     replacement: "$1[REDACTED_TOKEN]",
   },
   {
+    id: "named_secret_kv",
+    severity: "high",
     re: /((?:api\\?[_-]?key|api\\?[_-]?token|secret\\?[_-]?key|client\\?[_-]?secret|access\\?[_-]?token|auth\\?[_-]?token|refresh\\?[_-]?token|private\\?[_-]?token|bearer\\?[_-]?token|github\\?[_-]?token|bot\\?[_-]?token|password)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)(?!\[REDACTED|https?:\/\/|process\.env\.|\$\{?)([^\s"',;{}()[\]\\]{12,})((?:\\?["'])?)/gi,
     replacement: "$1[REDACTED]$3",
   },
   {
+    id: "generic_token_kv",
+    severity: "high",
     re: /((?:(?:^|[^A-Za-z0-9_]|\\[nrt])token)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)(?!\[REDACTED|https?:\/\/|process\.env\.|\$\{?)([^\s"',;{}()[\]\\]{16,})((?:\\?["'])?)/gi,
     replacement: "$1[REDACTED]$3",
   },
+  {
+    id: "fernet_encrypted_blob",
+    severity: "medium",
+    re: /\b(gAAAAA[A-Za-z0-9_-]{48,}=*)\b/g,
+    replacement: "[encrypted_payload_omitted]",
+  },
 ];
 
-export function redactSecrets(text: string): string {
+function escapeRegexLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function compileCustomRedactionRegexes(
+  custom?: CustomRedactionRules,
+): Array<{ id: string; re: RegExp; replacement: string }> {
+  if (!custom) return [];
+  const compiled: Array<{ id: string; re: RegExp; replacement: string }> = [];
+  for (let i = 0; i < (custom.literals?.length ?? 0); i++) {
+    const lit = custom.literals![i]?.trim();
+    if (!lit) continue;
+    compiled.push({
+      id: `custom_literal_${i + 1}`,
+      re: new RegExp(escapeRegexLiteral(lit), "g"),
+      replacement: "[REDACTED_CUSTOM]",
+    });
+  }
+  for (let i = 0; i < (custom.patterns?.length ?? 0); i++) {
+    const pat = custom.patterns![i]?.trim();
+    if (!pat) continue;
+    try {
+      compiled.push({
+        id: `custom_pattern_${i + 1}`,
+        re: new RegExp(pat, "g"),
+        replacement: "[REDACTED_CUSTOM]",
+      });
+    } catch {
+      // Ignore malformed user regex rather than crashing collection
+    }
+  }
+  return compiled;
+}
+
+function maskSample(raw: string): string {
+  const flat = raw.replace(/\s+/g, " ").trim();
+  if (flat.length <= 10) return "[REDACTED_SAMPLE]";
+  return `${flat.slice(0, 6)}...${flat.slice(-4)} (${flat.length} chars)`;
+}
+
+export function scanSecrets(
+  text: string,
+  custom?: CustomRedactionRules,
+): SecretScanMatch[] {
+  const matches: SecretScanMatch[] = [];
+  for (const def of SECRET_PATTERNS) {
+    def.re.lastIndex = 0;
+    const m = def.re.exec(text);
+    if (m) {
+      matches.push({
+        rule: def.id,
+        severity: def.severity,
+        sample: maskSample(m[0]),
+      });
+    }
+    def.re.lastIndex = 0;
+  }
+  for (const c of compileCustomRedactionRegexes(custom)) {
+    c.re.lastIndex = 0;
+    const m = c.re.exec(text);
+    if (m) {
+      matches.push({
+        rule: c.id,
+        severity: "high",
+        sample: maskSample(m[0]),
+      });
+    }
+    c.re.lastIndex = 0;
+  }
+  return matches;
+}
+
+export function redactSecrets(
+  text: string,
+  custom?: CustomRedactionRules,
+): string {
   let out = text;
   for (const { re, replacement } of SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    out = out.replace(re, replacement);
+  }
+  for (const { re, replacement } of compileCustomRedactionRegexes(custom)) {
+    re.lastIndex = 0;
     out = out.replace(re, replacement);
   }
   return out;
@@ -157,17 +333,38 @@ export function redactSecrets(text: string): string {
 
 export function stripLocalHomePath(text: string, homeDir = os.homedir()): string {
   if (!homeDir || homeDir === "/") return text;
-  const escaped = homeDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return text.replace(new RegExp(escaped, "g"), "~");
+  const trimmed = homeDir.replace(/[\\/]+$/, "");
+  if (!trimmed) return text;
+
+  const isWinDrive = /^[A-Za-z]:[\\/]/.test(trimmed);
+  const flags = isWinDrive ? "gi" : "g";
+
+  const variants = new Set<string>([trimmed]);
+  if (isWinDrive || trimmed.includes("\\")) {
+    const fwd = trimmed.replace(/\\/g, "/");
+    const back = trimmed.replace(/\//g, "\\");
+    const jsonEscaped = back.replace(/\\/g, "\\\\");
+    variants.add(jsonEscaped);
+    variants.add(back);
+    variants.add(fwd);
+  }
+
+  // Sort longest first so JSON double-backslash matches before single-backslash
+  let out = text;
+  for (const variant of Array.from(variants).sort((a, b) => b.length - a.length)) {
+    out = out.replace(new RegExp(escapeRegexLiteral(variant), flags), "~");
+  }
+  return out;
 }
 
 export function cleanText(
   text: string,
   profile: RetentionProfile,
   homeDir = os.homedir(),
+  customRedaction?: CustomRedactionRules,
 ): string {
   let out = text;
-  if (profile.redact_secrets) out = redactSecrets(out);
+  if (profile.redact_secrets) out = redactSecrets(out, customRedaction);
   if (profile.strip_local_home_path) out = stripLocalHomePath(out, homeDir);
   return out;
 }
@@ -489,17 +686,20 @@ function cleanNestedJsonValue(
   val: unknown,
   profile: RetentionProfile,
   homeDir: string,
+  customRedaction?: CustomRedactionRules,
 ): unknown {
   if (typeof val === "string") {
-    return cleanText(val, profile, homeDir);
+    return cleanText(val, profile, homeDir, customRedaction);
   }
   if (Array.isArray(val)) {
-    return val.map((item) => cleanNestedJsonValue(item, profile, homeDir));
+    return val.map((item) =>
+      cleanNestedJsonValue(item, profile, homeDir, customRedaction),
+    );
   }
   if (val && typeof val === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      out[k] = cleanNestedJsonValue(v, profile, homeDir);
+      out[k] = cleanNestedJsonValue(v, profile, homeDir, customRedaction);
     }
     return out;
   }
@@ -511,6 +711,7 @@ export function sanitizeToolArgs(
   args: Record<string, unknown> | undefined,
   profile: RetentionProfile,
   homeDir = os.homedir(),
+  customRedaction?: CustomRedactionRules,
 ): Record<string, unknown> | undefined {
   if (!args || profile.strip_tool_args) return undefined;
 
@@ -523,7 +724,7 @@ export function sanitizeToolArgs(
       FILE_BODY_ARG_KEYS.has(k)
     ) {
       if (inlineWriteLimit > 0 && v !== undefined) {
-        const cleanedVal = cleanNestedJsonValue(v, profile, homeDir);
+        const cleanedVal = cleanNestedJsonValue(v, profile, homeDir, customRedaction);
         const bytes =
           typeof cleanedVal === "string"
             ? Buffer.byteLength(cleanedVal, "utf8")
@@ -538,7 +739,7 @@ export function sanitizeToolArgs(
     }
 
     if (typeof v === "string") {
-      const cleaned = cleanText(v, profile, homeDir);
+      const cleaned = cleanText(v, profile, homeDir, customRedaction);
       const bytes = Buffer.byteLength(cleaned, "utf8");
       if (bytes > profile.max_tool_arg_value_bytes) {
         if (profile.max_tool_arg_value_bytes <= 0) {
@@ -550,7 +751,7 @@ export function sanitizeToolArgs(
         out[k] = cleaned;
       }
     } else if (v !== undefined) {
-      const cleanedVal = cleanNestedJsonValue(v, profile, homeDir);
+      const cleanedVal = cleanNestedJsonValue(v, profile, homeDir, customRedaction);
       const serialized = JSON.stringify(cleanedVal);
       if (serialized && Buffer.byteLength(serialized, "utf8") > profile.max_tool_arg_value_bytes * 2) {
         out[k] = summarizeOmittedValue(cleanedVal);
@@ -562,18 +763,58 @@ export function sanitizeToolArgs(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+const TITLE_NOISE_TAG_BLOCKS = [
+  /<(?:ide_opened_file|ide_selection|system-reminder|system_instruction|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|environment_context|recommended_plugins)>[\s\S]*?<\/(?:ide_opened_file|ide_selection|system-reminder|system_instruction|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|environment_context|recommended_plugins)>/gi,
+  /<\/?(?:user_query|USER_REQUEST|task|prompt|instructions?)>/gi,
+];
+
+/**
+ * Normalize a raw explicit or first-prompt title by stripping IDE XML wrappers,
+ * markdown heading hashes/quotes, and noisy boilerplate lines.
+ */
+export function cleanSessionTitle(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  let text = raw;
+  for (const re of TITLE_NOISE_TAG_BLOCKS) {
+    text = text.replace(re, "\n");
+  }
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) =>
+      l
+        .trim()
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/^>\s*/, "")
+        .replace(/^[-*]\s+/, "")
+        .trim(),
+    )
+    .filter(Boolean);
+
+  if (lines.length === 0) return undefined;
+  // Prefer the first non-fence, non-stack-frame line when possible
+  const meaningful =
+    lines.find(
+      (l) =>
+        !l.startsWith("```") &&
+        !/^at\s+\S+\s+\(/.test(l) &&
+        !/^[-=_]{3,}$/.test(l),
+    ) ?? lines[0]!;
+  const collapsed = meaningful.replace(/\s+/g, " ").trim();
+  if (!collapsed) return undefined;
+  return collapsed.length > 100 ? `${collapsed.slice(0, 100)}…` : collapsed;
+}
+
 export function deriveTitle(
   explicitTitle: string | undefined,
   events: CanonicalEvent[],
 ): string | undefined {
+  const cleanedExplicit = cleanSessionTitle(explicitTitle);
+  if (cleanedExplicit) return cleanedExplicit;
   const firstUser = events.find(
     (e): e is Extract<CanonicalEvent, { type: "user" }> =>
       e.type === "user" && e.text.trim().length > 0,
   );
-  const candidate = explicitTitle?.trim() || firstUser?.text.trim();
-  if (!candidate) return undefined;
-  const firstLine = candidate.replace(/\s+/g, " ").trim();
-  return firstLine.length > 100 ? `${firstLine.slice(0, 100)}…` : firstLine;
+  return cleanSessionTitle(firstUser?.text);
 }
 
 export interface SanitizeContext {
@@ -584,6 +825,7 @@ export interface SanitizeContext {
   git_branch?: string;
   git_commit?: string;
   homeDir?: string;
+  customRedaction?: CustomRedactionRules;
   isLocalNativeId?: boolean;
   resolvedLineage?: SessionMeta["lineage"];
   /** Optional map from child native_id -> { id, relPath } for populating subagent_ref */
@@ -598,6 +840,7 @@ export function sanitizeSession(
   profile: RetentionProfile = BUILTIN_PROFILES.default!,
 ): CanonicalSession | null {
   const homeDir = ctx.homeDir ?? os.homedir();
+  const customRedaction = ctx.customRedaction;
   const allowedTypes = new Set<EventType>(profile.include_types);
   const omitCategories = new Set<ToolCategory>(profile.tool_result_categories_omit);
 
@@ -614,6 +857,11 @@ export function sanitizeSession(
     string,
     { name: string; category: ToolCategory; target?: string }
   >();
+  // Per-native-event-id sub-index counter & content-anchored occurrence counter so
+  // inserting/dropping an earlier event never shifts subsequent eids.
+  const nativeEventSubCounts = new Map<string, number>();
+  const noIdOccurrenceCounts = new Map<string, number>();
+
   const touchedFiles = new Set<string>();
   const events: CanonicalEvent[] = [];
 
@@ -636,11 +884,24 @@ export function sanitizeSession(
 
     const baseFields = (textHint?: string) => {
       seq += 1;
+      let subIndex: number | undefined;
+      let occurrence: number | undefined;
+      if (ev.native_event_id) {
+        const subKey = `${ev.native_event_id}\0${ev.type}`;
+        subIndex = nativeEventSubCounts.get(subKey) ?? 0;
+        nativeEventSubCounts.set(subKey, subIndex + 1);
+      } else {
+        const occKey = `${ev.type}\0${ev.ts ?? ""}\0${(textHint ?? "").slice(0, 200)}`;
+        occurrence = noIdOccurrenceCounts.get(occKey) ?? 0;
+        noIdOccurrenceCounts.set(occKey, occurrence + 1);
+      }
       const eid = computeEventId({
         nativeId: raw.native_id,
         nativeEventId: ev.native_event_id,
-        subIndex: idx,
+        subIndex,
+        occurrence,
         seq,
+        ts: ev.ts,
         type: ev.type,
         textHint,
       });
@@ -655,22 +916,44 @@ export function sanitizeSession(
 
     switch (ev.type) {
       case "user": {
-        const text = cleanText(ev.text, profile, homeDir).trim();
-        if (!text && (!ev.attachments || ev.attachments.length === 0)) continue;
+        const text = cleanText(ev.text, profile, homeDir, customRedaction).trim();
+        const cleanAttachments =
+          ev.attachments && ev.attachments.length > 0
+            ? ev.attachments.map((att) => ({
+                ...att,
+                ...(att.name
+                  ? { name: cleanText(att.name, profile, homeDir, customRedaction) }
+                  : {}),
+                ...(att.path
+                  ? {
+                      path: cleanText(
+                        normalizeRelativeFileTarget(
+                          att.path,
+                          ctx.repo_root,
+                          raw.cwd_abs,
+                          homeDir,
+                        ),
+                        profile,
+                        homeDir,
+                        customRedaction,
+                      ),
+                    }
+                  : {}),
+              }))
+            : undefined;
+        if (!text && !cleanAttachments) continue;
         turns += 1;
         events.push({
           ...baseFields(text),
           type: "user",
           text,
-          ...(ev.attachments && ev.attachments.length > 0
-            ? { attachments: ev.attachments }
-            : {}),
+          ...(cleanAttachments ? { attachments: cleanAttachments } : {}),
         });
         break;
       }
 
       case "thinking": {
-        const cleaned = cleanText(ev.text, profile, homeDir).trim();
+        const cleaned = cleanText(ev.text, profile, homeDir, customRedaction).trim();
         if (!cleaned && !ev.redacted) continue;
         const { text } =
           profile.max_thinking_bytes > 0
@@ -687,7 +970,7 @@ export function sanitizeSession(
       }
 
       case "assistant": {
-        const text = cleanText(ev.text, profile, homeDir).trim();
+        const text = cleanText(ev.text, profile, homeDir, customRedaction).trim();
         if (!text) continue;
         events.push({
           ...baseFields(text),
@@ -708,17 +991,27 @@ export function sanitizeSession(
           homeDir,
         );
         const target = ev.target
-          ? cleanText(ev.target, profile, homeDir)
+          ? cleanText(ev.target, profile, homeDir, customRedaction)
           : extracted.target
-            ? cleanText(extracted.target, profile, homeDir)
+            ? cleanText(extracted.target, profile, homeDir, customRedaction)
             : undefined;
-        if (extracted.touchedFile) touchedFiles.add(extracted.touchedFile);
+        if (extracted.touchedFile) {
+          touchedFiles.add(
+            cleanText(extracted.touchedFile, profile, homeDir, customRedaction),
+          );
+        }
         callInfoById.set(ev.call_id, { name: ev.name, category, target });
 
-        const cleanArgs = sanitizeToolArgs(category, ev.args, profile, homeDir);
+        const cleanArgs = sanitizeToolArgs(
+          category,
+          ev.args,
+          profile,
+          homeDir,
+          customRedaction,
+        );
         toolCalls += 1;
         events.push({
-          ...baseFields(`${ev.name}:${target ?? ""}`),
+          ...baseFields(`${ev.name}:${ev.call_id}:${target ?? ""}`),
           type: "tool_call",
           call_id: ev.call_id,
           name: ev.name,
@@ -737,7 +1030,9 @@ export function sanitizeSession(
 
         if (profile.only_error_tool_results && ev.ok) continue;
 
-        const rawText = ev.text ? cleanText(ev.text, profile, homeDir) : "";
+        const rawText = ev.text
+          ? cleanText(ev.text, profile, homeDir, customRedaction)
+          : "";
         const originalBytes = Buffer.byteLength(rawText, "utf8");
         const originalLines = countLines(rawText);
 
@@ -773,7 +1068,7 @@ export function sanitizeSession(
           : profile.max_tool_result_bytes.error;
         const { text, truncated } = truncateHeadTail(rawText, limit);
         events.push({
-          ...baseFields(text || ev.call_id),
+          ...baseFields(`${ev.call_id}:${text}`),
           type: "tool_result",
           call_id: ev.call_id,
           ok: ev.ok,
@@ -799,7 +1094,14 @@ export function sanitizeSession(
           child_path: childPath,
           ...(ev.role ?? resolved?.role ? { role: ev.role ?? resolved?.role } : {}),
           ...(ev.prompt_brief
-            ? { prompt_brief: cleanText(ev.prompt_brief, profile, homeDir).slice(0, 300) }
+            ? {
+                prompt_brief: cleanText(
+                  ev.prompt_brief,
+                  profile,
+                  homeDir,
+                  customRedaction,
+                ).slice(0, 300),
+              }
             : {}),
           ...(ev.summary ?? resolved?.summary
             ? {
@@ -807,6 +1109,7 @@ export function sanitizeSession(
                   (ev.summary ?? resolved?.summary)!,
                   profile,
                   homeDir,
+                  customRedaction,
                 ).slice(0, 600),
               }
             : {}),
@@ -817,17 +1120,27 @@ export function sanitizeSession(
 
       case "checkpoint": {
         const checkpointLimit = profile.max_checkpoint_bytes ?? 24_576;
-        const cleaned = ev.text ? cleanText(ev.text, profile, homeDir) : undefined;
+        const cleaned = ev.text
+          ? cleanText(ev.text, profile, homeDir, customRedaction)
+          : undefined;
         const text =
           cleaned && checkpointLimit > 0
             ? truncateHead(cleaned, checkpointLimit).text
             : cleaned;
+        const cleanedData = ev.data
+          ? (cleanNestedJsonValue(
+              ev.data,
+              profile,
+              homeDir,
+              customRedaction,
+            ) as Record<string, unknown>)
+          : undefined;
         events.push({
           ...baseFields(`${ev.kind}:${text ?? ""}`),
           type: "checkpoint",
           kind: ev.kind,
           ...(text ? { text } : {}),
-          ...(ev.data ? { data: ev.data } : {}),
+          ...(cleanedData ? { data: cleanedData } : {}),
         });
         break;
       }
@@ -847,11 +1160,11 @@ export function sanitizeSession(
   const updatedAt = lastTs ?? createdAt;
 
   const title = deriveTitle(
-    raw.title ? cleanText(raw.title, profile, homeDir) : undefined,
+    raw.title ? cleanText(raw.title, profile, homeDir, customRedaction) : undefined,
     events,
   );
   const summary = raw.summary
-    ? cleanText(raw.summary, profile, homeDir).slice(0, 600)
+    ? cleanText(raw.summary, profile, homeDir, customRedaction).slice(0, 600)
     : undefined;
 
   const filesTouchedArr = Array.from(touchedFiles).sort().slice(0, 200);

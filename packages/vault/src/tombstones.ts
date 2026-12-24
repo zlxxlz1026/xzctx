@@ -16,6 +16,7 @@ import {
   saveWatermarks,
   writeFileAtomic,
 } from "./config.js";
+import { withVaultLockSync } from "./lock.js";
 import { rebuildManifest, resolveManifestEntryById } from "./manifest.js";
 import { removeStarIds } from "./stars.js";
 
@@ -143,6 +144,15 @@ export interface DeleteSessionResult {
  * NEVER touches native agent directories (`~/.claude`, `~/.codex`, etc.).
  */
 export function deleteSession(
+  vaultDir: string,
+  idOrPrefix: string,
+): DeleteSessionResult {
+  return withVaultLockSync(vaultDir, "delete", () =>
+    deleteSessionUnlocked(vaultDir, idOrPrefix),
+  );
+}
+
+function deleteSessionUnlocked(
   vaultDir: string,
   idOrPrefix: string,
 ): DeleteSessionResult {
@@ -305,6 +315,15 @@ export interface RestoreSessionResult {
  * from native agent storage.
  */
 export function restoreSession(
+  vaultDir: string,
+  idOrPrefix: string,
+): RestoreSessionResult {
+  return withVaultLockSync(vaultDir, "restore", () =>
+    restoreSessionUnlocked(vaultDir, idOrPrefix),
+  );
+}
+
+function restoreSessionUnlocked(
   vaultDir: string,
   idOrPrefix: string,
 ): RestoreSessionResult {

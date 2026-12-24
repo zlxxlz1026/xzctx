@@ -979,4 +979,44 @@ describe("@xzctx/web server API and static SPA serving", () => {
       await hDel.close();
     }
   });
+
+  it("blocks cross-origin, cross-site, and DNS-rebinding Host headers on mutating endpoints (CSRF protection)", async () => {
+    // Untrusted Origin blocked on POST /api/collect, PUT /star, DELETE /star, DELETE /sessions/:id
+    for (const [urlPath, method] of [
+      ["/api/collect", "POST"],
+      ["/api/sessions/ses_bbbb33330003/star", "PUT"],
+      ["/api/sessions/ses_bbbb33330003/star", "DELETE"],
+      ["/api/sessions/ses_bbbb33330003", "DELETE"],
+    ] as const) {
+      const rOrigin = await fetch(`${handle.url}${urlPath}`, {
+        method,
+        headers: { Origin: "https://evil.example.com" },
+      });
+      assert.equal(rOrigin.status, 403, `Expected 403 for untrusted Origin on ${method} ${urlPath}`);
+
+      const rFetchSite = await fetch(`${handle.url}${urlPath}`, {
+        method,
+        headers: { "Sec-Fetch-Site": "cross-site" },
+      });
+      assert.equal(rFetchSite.status, 403, `Expected 403 for cross-site Sec-Fetch-Site on ${method} ${urlPath}`);
+
+      const rReferer = await fetch(`${handle.url}${urlPath}`, {
+        method,
+        headers: { Referer: "https://evil.example.com/attack.html" },
+      });
+      assert.equal(rReferer.status, 403, `Expected 403 for untrusted Referer on ${method} ${urlPath}`);
+
+      const rRebind = await rawHttpRequest(handle.port, urlPath, method, {
+        Host: "evil.example.com:3456",
+      });
+      assert.equal(rRebind.status, 403, `Expected 403 for DNS-rebinding Host header on ${method} ${urlPath}`);
+    }
+
+    // Loopback Origin is still allowed for local browser / Vite dev server
+    const rAllowed = await fetch(`${handle.url}/api/sessions/ses_bbbb33330003/star`, {
+      method: "PUT",
+      headers: { Origin: "http://localhost:5173", "Sec-Fetch-Site": "same-site" },
+    });
+    assert.equal(rAllowed.status, 200);
+  });
 });

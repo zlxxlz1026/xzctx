@@ -10,7 +10,12 @@ import {
   serializeCanonicalJsonl,
   type CanonicalSession,
 } from "@xzctx/contract";
-import { getDeviceConfigPath, initVault, rebuildManifest } from "@xzctx/vault";
+import {
+  getDeviceConfigPath,
+  initVault,
+  rebuildManifest,
+  saveHealthSnapshot,
+} from "@xzctx/vault";
 
 const CLI_BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "bin.js");
 
@@ -46,7 +51,7 @@ function captureCli(
   });
 }
 
-describe("@xzctx/cli star, delete/rm, restore, and find filters", () => {
+describe("@xzctx/cli star, delete/rm, restore, audit, flag hygiene, and find filters", () => {
   it("supports star, unstar, find --starred --sort turns, rm/delete, and restore --list/<id>", async () => {
     const tmp = makeTempDir("xzctx-cli-test-");
     const vaultDir = path.join(tmp, "vault");
@@ -251,5 +256,115 @@ describe("@xzctx/cli star, delete/rm, restore, and find filters", () => {
     assert.equal(found3[0]!.entry.id, sessionId);
 
     fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("reports dynamic version from package.json and rejects unknown/typo flags cleanly", async () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    ) as { version: string };
+
+    const ver = await captureCli(["--version"]);
+    assert.equal(ver.code, 0);
+    assert.equal(ver.stdout.trim(), `xzctx ${pkg.version}`);
+
+    const typo = await captureCli(["collect", "--agents", "codex"]);
+    assert.equal(typo.code, 1);
+    assert.match(typo.stderr, /Unknown option "--agents"/);
+
+    const missingVal = await captureCli(["find", "--agent", "--json"]);
+    assert.equal(missingVal.code, 1);
+    assert.match(missingVal.stderr, /Option "--agent" requires a value/);
+  });
+
+  it("runs xzctx audit --strict and exits 0 on clean vault, 2 on leaked secret", async () => {
+    const tmp = makeTempDir("xzctx-cli-audit-");
+    try {
+      initVault({ vaultDir: tmp, device: "test-mac", initGit: false });
+      const sessRel = "sessions/codex/2026-12/20261224-1000__clean__11112222.jsonl";
+      writeSession(tmp, sessRel, {
+        meta: {
+          v: CONTRACT_VERSION,
+          type: "meta",
+          id: "ses_111122223333",
+          native_id: "n1",
+          agent: "codex",
+          device: "test-mac",
+          project_id: "github.com/acme/demo",
+          stats: { events: 1, turns: 1, tool_calls: 0, subagents: 0 },
+          profile: "default",
+          created_at: "2026-12-24T10:00:00.000Z",
+          updated_at: "2026-12-24T10:00:00.000Z",
+        },
+        events: [{ eid: "e1", seq: 1, type: "user", text: "Hello clean world" }],
+      });
+      rebuildManifest(tmp);
+
+      const cleanRes = await captureCli(["audit", "--vault", tmp, "--strict", "--json"]);
+      assert.equal(cleanRes.code, 0);
+      assert.equal(JSON.parse(cleanRes.stdout).clean, true);
+
+      // Inject a leaked token -> strict audit exits 2 even with --json!
+      const absPath = path.join(tmp, sessRel);
+      const fakeGhToken = ["ghp", "1234567890abcdefghijklmnop"].join("_");
+      fs.writeFileSync(
+        absPath,
+        fs
+          .readFileSync(absPath, "utf8")
+          .replace("Hello clean world", `Leak ${fakeGhToken}`),
+        "utf8",
+      );
+      const leakRes = await captureCli(["audit", "--vault", tmp, "--strict", "--json"]);
+      assert.equal(leakRes.code, 2);
+      assert.ok(JSON.parse(leakRes.stdout).high_count >= 1);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("exits with code 2 for xzctx collect --json --strict when high-severity drift alerts occur", async () => {
+    const tmp = makeTempDir("xzctx-cli-strict-");
+    const emptyRoot = path.join(tmp, "empty-agent-dir");
+    fs.mkdirSync(emptyRoot, { recursive: true });
+    try {
+      initVault({ vaultDir: tmp, device: "test-mac", initGit: false });
+      const devPath = getDeviceConfigPath(tmp);
+      const devCfg = JSON.parse(fs.readFileSync(devPath, "utf8")) as Record<string, unknown>;
+      devCfg.agent_roots = { pi: [emptyRoot] };
+      fs.writeFileSync(devPath, `${JSON.stringify(devCfg, null, 2)}\n`, "utf8");
+
+      saveHealthSnapshot(
+        tmp,
+        [
+          {
+            agent: "pi",
+            discovered: 5,
+            collected: 5,
+            subagents: 0,
+            skipped_unchanged: 0,
+            skipped_empty: 0,
+            errors: 0,
+            raw_bytes: 1000,
+            vault_bytes: 500,
+          },
+        ],
+        [],
+      );
+
+      const res = await captureCli([
+        "collect",
+        "--vault",
+        tmp,
+        "--agent",
+        "pi",
+        "--dry-run",
+        "--json",
+        "--strict",
+      ]);
+      assert.equal(res.code, 2);
+      const parsed = JSON.parse(res.stdout) as { alerts: Array<{ code: string }> };
+      assert.ok(parsed.alerts.some((a) => a.code === "SOURCE_DROPPED_TO_ZERO"));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

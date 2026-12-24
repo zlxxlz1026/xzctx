@@ -57,7 +57,7 @@ All adapters are strictly **read-only** against native agent directories and use
 
 ## Quick Start
 
-Requires **Node.js >= 22.5** (built-in `node:sqlite` and zstd support; zero native C++ build steps).
+Requires **Node.js >= 22.15** (built-in `node:sqlite` and zstd support; zero native C++ build steps).
 
 ```bash
 # 1. Clone, install, and build
@@ -90,10 +90,11 @@ xzctx web
 # Collect & audit
 xzctx collect [--agent codex,claude-code] [--force] [--dry-run] [--strict]
 xzctx doctor [--sample 10] [--strict]      # Audit upstream schema drift (exits 2 on error with --strict)
+xzctx audit [--staged] [--strict]          # Scan vaulted sessions for leaked secrets or home paths
 xzctx stats [--json]                       # Vault counts & storage breakdown by agent
 
 # Search & hand off to another Agent
-xzctx find "oauth mutex" --limit 10        # Metadata + full-text search (auto-uses ripgrep if installed)
+xzctx find "oauth mutex" --since 7d        # Metadata + semantic full-text search (auto-uses ripgrep)
 xzctx find --starred --paths               # Print absolute paths of starred sessions
 xzctx find --sort turns --limit 10         # Surface deepest multi-turn sessions
 xzctx show <id> --profile slim --format md
@@ -109,7 +110,7 @@ xzctx restore <id> --collect               # Remove tombstone and re-collect fro
 # Web UI & Cross-Device Git Sync
 xzctx web [--port 3456] [--no-open] [--no-sync]   # Alias: xzctx ui
 xzctx init --remote git@github.com:<you>/<private-vault>.git
-xzctx sync [--no-push]                     # Commit, pull, auto-merge JSONL conflicts, and push
+xzctx sync [--no-push] [--force-push-secrets]  # Commit, pull, auto-merge conflicts, audit secrets & push
 ```
 
 > **Privacy Note:** Your collected sessions live in `~/.xzctx` (or `$XZCTX_VAULT_DIR`), completely separate from this source repository. Always sync your `~/.xzctx` vault to a **private** Git repository.

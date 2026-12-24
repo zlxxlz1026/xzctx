@@ -10,17 +10,24 @@ import type {
   SessionAdapter,
 } from "@xzctx/contract";
 import {
+  VaultLockError,
+  auditVault,
   collectSessions,
   deleteSession,
   findSessions,
+  getManifestPath,
+  getVaultLockPath,
   initVault,
   loadStars,
   loadTombstones,
+  parseSinceToIso,
+  rebuildManifest,
   resolveSessionById,
   restoreSession,
   starSession,
   syncVault,
   unstarSession,
+  withVaultLock,
 } from "./index.js";
 
 function makeTempDir(prefix: string): string {
@@ -1001,6 +1008,274 @@ describe("@xzctx/vault end-to-end collect, search, and 2-device Git sync", () =>
     const repB = await collectSessions({ vaultDir: vaultB, adapters: [restorableAdapter] });
     assert.equal(repB.totals.collected, 1);
     assert.ok((await findSessions(vaultB, {})).some((h) => h.entry.id === idR));
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("preserves subagent_ref relative paths & summaries when parent updates while subagent is skipped_unchanged", async () => {
+    const tmp = makeTempDir("xzctx-sub-keep-");
+    const vaultDir = path.join(tmp, "vault");
+    initVault({ vaultDir, device: "mac-a", initGit: false });
+
+    let parentVer = 1;
+    const adapter: SessionAdapter = {
+      agent: "claude-code",
+      async *discover() {
+        yield {
+          agent: "claude-code",
+          native_id: "p-main",
+          source_path: "/mock/p-main.jsonl",
+          mtime_ms: parentVer === 1 ? 1000 : 2000,
+          size_bytes: parentVer === 1 ? 500 : 900,
+        };
+        yield {
+          agent: "claude-code",
+          native_id: "p-sub",
+          source_path: "/mock/p-sub.jsonl",
+          mtime_ms: 1001, // UNCHANGED on run 2!
+          size_bytes: 300,
+          parent_native_id: "p-main",
+          subagent_role: "Researcher",
+        };
+      },
+      async extract(ref): Promise<RawExtractedSession | null> {
+        if (ref.native_id === "p-main") {
+          const events: RawExtractedSession["events"] = [
+            { type: "user", ts: "2026-12-23T10:00:01Z", native_event_id: "u1", text: "Start research" },
+            {
+              type: "subagent_ref",
+              ts: "2026-12-23T10:00:05Z",
+              native_event_id: "sr1",
+              child_native_id: "p-sub",
+              status: "completed",
+            },
+            { type: "assistant", ts: "2026-12-23T10:01:00Z", native_event_id: "a1", text: "Initial reply" },
+          ];
+          if (parentVer === 2) {
+            events.push(
+              { type: "user", ts: "2026-12-23T10:05:00Z", native_event_id: "u2", text: "Follow-up turn" },
+              { type: "assistant", ts: "2026-12-23T10:05:30Z", native_event_id: "a2", text: "Second reply" },
+            );
+          }
+          return {
+            agent: "claude-code",
+            native_id: "p-main",
+            created_at: "2026-12-23T10:00:00Z",
+            updated_at: parentVer === 1 ? "2026-12-23T10:01:00Z" : "2026-12-23T10:05:30Z",
+            title: "Parent session with subagent",
+            events,
+          };
+        }
+        return {
+          agent: "claude-code",
+          native_id: "p-sub",
+          created_at: "2026-12-23T10:00:05Z",
+          updated_at: "2026-12-23T10:00:30Z",
+          lineage: { parent_native_id: "p-main", relation: "spawn", role: "Researcher" },
+          events: [
+            { type: "user", ts: "2026-12-23T10:00:05Z", text: "Inspect lock" },
+            { type: "assistant", ts: "2026-12-23T10:00:30Z", text: "Key finding: add atomic lockfile." },
+          ],
+        };
+      },
+    };
+
+    const r1 = await collectSessions({ vaultDir, adapters: [adapter] });
+    assert.equal(r1.totals.collected, 2);
+    const before = resolveSessionById(vaultDir, "p-main");
+    const subRefBefore = before.session.events.find((e) => e.type === "subagent_ref");
+    assert.ok(subRefBefore && subRefBefore.type === "subagent_ref");
+    assert.ok(subRefBefore.child_path.includes(".subagents/sub__Researcher__"));
+
+    // Run 2: ONLY parent changes, child is skipped_unchanged
+    parentVer = 2;
+    const r2 = await collectSessions({ vaultDir, adapters: [adapter] });
+    assert.equal(r2.totals.collected, 1);
+    assert.equal(r2.totals.skipped_unchanged, 1);
+
+    const after = resolveSessionById(vaultDir, "p-main");
+    const subRefAfter = after.session.events.find((e) => e.type === "subagent_ref");
+    assert.ok(subRefAfter && subRefAfter.type === "subagent_ref");
+    assert.equal(subRefAfter.child_path, subRefBefore.child_path);
+    assert.equal(subRefAfter.role, "Researcher");
+    assert.ok(subRefAfter.summary?.includes("Key finding: add atomic lockfile."));
+
+    // Stat-incremental rebuildManifest must skip rewriting when nothing changed
+    const mp = getManifestPath(vaultDir);
+    const mtimeBefore = fs.statSync(mp).mtimeMs;
+    await new Promise((r) => setTimeout(r, 20));
+    rebuildManifest(vaultDir);
+    assert.equal(fs.statSync(mp).mtimeMs, mtimeBefore);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("supports Device #2 init --remote bootstrap (unrelated histories, vault.json/.gitignore merge, duplicate meta.id dedup) and fails loudly on bad remote", async () => {
+    const tmp = makeTempDir("xzctx-dev2-");
+    const bareRemote = path.join(tmp, "remote.git");
+    const vaultA = path.join(tmp, "vault-a");
+    const vaultB = path.join(tmp, "vault-b");
+    execFileSync("git", ["init", "--bare", "-b", "main", bareRemote]);
+
+    // Device A initializes with remote, collects an UNTITLED version of shared-1, and pushes
+    initVault({ vaultDir: vaultA, device: "mac-a", remote: bareRemote });
+    configureGitUser(vaultA);
+    const adapterA = makeMockAdapter([
+      {
+        ref: { agent: "claude-code", native_id: "shared-1", source_path: "/mock/s1.jsonl", mtime_ms: 1000, size_bytes: 400 },
+        raw: {
+          agent: "claude-code",
+          native_id: "shared-1",
+          created_at: "2026-12-23T10:00:00Z",
+          updated_at: "2026-12-23T10:01:00Z",
+          // No title & punctuation-only first message so filename has no title slug
+          events: [
+            { type: "user", ts: "2026-12-23T10:00:01Z", native_event_id: "e1", text: "..." },
+            { type: "assistant", ts: "2026-12-23T10:01:00Z", native_event_id: "e2", text: "From device A" },
+          ],
+        },
+      },
+    ]);
+    await collectSessions({ vaultDir: vaultA, adapters: [adapterA] });
+    syncVault({ vaultDir: vaultA });
+
+    // Device B uses `initVault --remote` (fresh git init, UNRELATED history!) instead of git clone,
+    // AND collects a TITLED version of the exact same `shared-1` session (different filename)!
+    initVault({ vaultDir: vaultB, device: "linux-b", remote: bareRemote });
+    configureGitUser(vaultB);
+    const adapterB = makeMockAdapter([
+      {
+        ref: { agent: "claude-code", native_id: "shared-1", source_path: "/mock/s1.jsonl", mtime_ms: 2000, size_bytes: 500 },
+        raw: {
+          agent: "claude-code",
+          native_id: "shared-1",
+          created_at: "2026-12-23T10:00:00Z",
+          updated_at: "2026-12-23T10:05:00Z",
+          title: "Titled Session On Device B",
+          events: [
+            { type: "user", ts: "2026-12-23T10:00:01Z", native_event_id: "e1", text: "..." },
+            { type: "assistant", ts: "2026-12-23T10:05:00Z", native_event_id: "e3", text: "From device B" },
+          ],
+        },
+      },
+    ]);
+    await collectSessions({ vaultDir: vaultB, adapters: [adapterB] });
+
+    // Sync on Device B must cleanly merge unrelated histories, vault.json/.gitignore, and deduplicate `shared-1`!
+    const syncB = syncVault({ vaultDir: vaultB });
+    assert.equal(syncB.pulled, true);
+    assert.equal(syncB.pushed, true);
+    assert.equal(syncB.manifest_sessions, 1);
+    assert.equal(syncB.deduplicated_sessions?.length, 1);
+
+    const resolved = resolveSessionById(vaultB, "shared-1");
+    assert.ok(resolved.entry.rel_path.includes("Titled-Session-On-Device-B"));
+    const replyTexts = resolved.session.events
+      .filter((e) => e.type === "assistant")
+      .map((e) => (e.type === "assistant" ? e.text : ""));
+    assert.ok(replyTexts.includes("From device A"));
+    assert.ok(replyTexts.includes("From device B"));
+
+    // Broken remote URL must fail loudly instead of silently returning ok
+    execFileSync("git", ["remote", "set-url", "origin", path.join(tmp, "nonexistent-remote.git")], { cwd: vaultB });
+    assert.throws(() => syncVault({ vaultDir: vaultB, noPush: true }), /Git fetch from origin/);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("blocks pushing leaked secrets via pre-push audit firewall unless --force-push-secrets is set, and runs semantic search + relative --since", async () => {
+    const tmp = makeTempDir("xzctx-audit-search-");
+    const bareRemote = path.join(tmp, "remote.git");
+    const vaultDir = path.join(tmp, "vault");
+    execFileSync("git", ["init", "--bare", "-b", "main", bareRemote]);
+    initVault({ vaultDir, device: "mac-a", remote: bareRemote });
+    configureGitUser(vaultDir);
+
+    const adapter = makeMockAdapter([
+      {
+        ref: { agent: "codex", native_id: "search-1", source_path: "/mock/search-1.jsonl", mtime_ms: 1000, size_bytes: 400 },
+        raw: {
+          agent: "codex",
+          native_id: "search-1",
+          created_at: new Date(Date.now() - 2 * 24 * 3600 * 1000).toISOString(),
+          updated_at: new Date(Date.now() - 2 * 24 * 3600 * 1000).toISOString(),
+          title: "Database connection pooling",
+          events: [
+            { type: "user", text: "How should we size pgBouncer pools?" },
+            { type: "assistant", text: "Use transaction pooling with max 50 server connections." },
+          ],
+        },
+      },
+    ]);
+    await collectSessions({ vaultDir, adapters: [adapter] });
+
+    // Semantic search must NOT false-match raw JSON structural keys like "assistant" or "tool_call"
+    const noiseHits = await findSessions(vaultDir, { query: "assistant" });
+    assert.equal(noiseHits.length, 0);
+    const realHits = await findSessions(vaultDir, { query: "pgBouncer transaction" });
+    assert.equal(realHits.length, 1);
+    assert.ok((realHits[0]!.matches?.length ?? 0) >= 1);
+
+    // Relative --since 7d matches (2d old); --since 24h excludes it; invalid throws clear error
+    assert.equal((await findSessions(vaultDir, { since: "7d" })).length, 1);
+    assert.equal((await findSessions(vaultDir, { since: "24h" })).length, 0);
+    assert.ok(parseSinceToIso("2w") < new Date().toISOString());
+    assert.throws(() => parseSinceToIso("not-a-date"), /Invalid --since value/);
+
+    // Clean vault audits cleanly and pushes
+    assert.equal(auditVault({ vaultDir }).clean, true);
+    assert.equal(syncVault({ vaultDir }).pushed, true);
+
+    // Manually inject a leaked secret into a vaulted JSONL file -> audit detects & sync blocks push!
+    const sessPath = resolveSessionById(vaultDir, "search-1").abs_path;
+    const fakeOpenAiKey = ["sk", "proj", "999988887777666655554444"].join("-");
+    const leaked = fs
+      .readFileSync(sessPath, "utf8")
+      .replace("max 50 server connections", `use key ${fakeOpenAiKey}`);
+    fs.writeFileSync(sessPath, leaked, "utf8");
+
+    const audit = auditVault({ vaultDir });
+    assert.equal(audit.clean, false);
+    assert.ok(audit.high_count >= 1);
+    assert.equal(audit.findings[0]!.sample.includes("999988887777666655554444"), false);
+
+    assert.throws(
+      () => syncVault({ vaultDir }),
+      /Pre-push secret audit blocked push/,
+    );
+
+    // Explicit override allows push when user insists
+    const forced = syncVault({ vaultDir, forcePushSecrets: true });
+    assert.equal(forced.pushed, true);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("recovers stale dead-PID vault.lock files and enforces cross-process lock contention", async () => {
+    const tmp = makeTempDir("xzctx-lock-");
+    const vaultDir = path.join(tmp, "vault");
+    initVault({ vaultDir, device: "mac-a", initGit: false });
+    const lockPath = getVaultLockPath(vaultDir);
+
+    // Write a stale lock owned by a non-existent PID
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 99999999, acquired_at: new Date().toISOString(), label: "crashed" }),
+    );
+    const val = await withVaultLock(vaultDir, "test", async () => 42);
+    assert.equal(val, 42);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // Write a lock held by an alive PID (parent/init PID 1 or current process via external file without in-process ref)
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid, acquired_at: new Date().toISOString(), label: "external" }),
+    );
+    await assert.rejects(
+      () => withVaultLock(vaultDir, "contender", async () => 1, { timeoutMs: 120 }),
+      (err: unknown) => err instanceof VaultLockError,
+    );
+    fs.unlinkSync(lockPath);
 
     fs.rmSync(tmp, { recursive: true, force: true });
   });

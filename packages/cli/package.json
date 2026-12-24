@@ -1,6 +1,6 @@
 {
   "name": "@xzctx/cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "CLI for xzctx — collect, search, inspect, export, and Git-sync AI coding agent sessions",
   "license": "MIT",
   "type": "module",

@@ -10,6 +10,7 @@ import {
   CodexAdapter,
   CursorAdapter,
   PiAdapter,
+  isAbsoluteAnyPlatform,
   parseCursorEmbeddedTimestamp,
 } from "./index.js";
 
@@ -127,31 +128,45 @@ describe("@xzctx/adapters real-world edge-case fixtures", () => {
     process.env.CURSOR_DESKTOP_USER_DIR = userDir;
     try {
       const adapter = new CursorAdapter();
-      const refs = [];
-      for await (const r of adapter.discover({ homeDir: tmp })) {
-        refs.push(r);
+      adapter.open();
+      try {
+        const refs = [];
+        for await (const r of adapter.discover({ homeDir: tmp })) {
+          refs.push(r);
+        }
+        assert.equal(refs.length, 1);
+        assert.equal(refs[0]!.native_id, "cid-1");
+        // mtime_ms must be the exact composer timestamp (NOT distorted by SQLite rowid)
+        assert.equal(refs[0]!.mtime_ms, 1786990050000);
+        assert.ok(refs[0]!.fingerprint && refs[0]!.fingerprint.includes("1786990050000:"));
+
+        const raw = await adapter.extract(refs[0]!);
+        assert.ok(raw);
+        assert.equal(raw.title, "Fix auth retry");
+        assert.equal(raw.cwd_abs, "/tmp/my-cursor-app");
+        assert.equal(raw.model, "claude-sonnet-4");
+        assert.equal(raw.tokens_in, 100);
+        assert.equal(raw.tokens_out, 50);
+
+        // Signature-only thinking must be dropped
+        assert.equal(raw.events.some((e) => e.type === "thinking"), false);
+        const tc = raw.events.find((e) => e.type === "tool_call");
+        assert.ok(tc && tc.type === "tool_call");
+        assert.equal(tc.call_id, "toolu_01_newline");
+
+        const tr = raw.events.find((e) => e.type === "tool_result");
+        assert.ok(tr && tr.type === "tool_result");
+        assert.equal(tr.ok, false);
+        assert.ok(tr.text?.includes("FAIL src/auth.test.ts"));
+      } finally {
+        adapter.close();
       }
-      assert.equal(refs.length, 1);
-      assert.equal(refs[0]!.native_id, "cid-1");
 
-      const raw = await adapter.extract(refs[0]!);
-      assert.ok(raw);
-      assert.equal(raw.title, "Fix auth retry");
-      assert.equal(raw.cwd_abs, "/tmp/my-cursor-app");
-      assert.equal(raw.model, "claude-sonnet-4");
-      assert.equal(raw.tokens_in, 100);
-      assert.equal(raw.tokens_out, 50);
-
-      // Signature-only thinking must be dropped
-      assert.equal(raw.events.some((e) => e.type === "thinking"), false);
-      const tc = raw.events.find((e) => e.type === "tool_call");
-      assert.ok(tc && tc.type === "tool_call");
-      assert.equal(tc.call_id, "toolu_01_newline");
-
-      const tr = raw.events.find((e) => e.type === "tool_result");
-      assert.ok(tr && tr.type === "tool_result");
-      assert.equal(tr.ok, false);
-      assert.ok(tr.text?.includes("FAIL src/auth.test.ts"));
+      // Cross-platform absolute path helper recognizes both POSIX and Windows drive paths
+      assert.equal(isAbsoluteAnyPlatform("/Users/alice/app"), true);
+      assert.equal(isAbsoluteAnyPlatform("C:\\Users\\Alice\\app"), true);
+      assert.equal(isAbsoluteAnyPlatform("D:/work/repo"), true);
+      assert.equal(isAbsoluteAnyPlatform("relative/path.ts"), false);
     } finally {
       if (prevEnv === undefined) delete process.env.CURSOR_DESKTOP_USER_DIR;
       else process.env.CURSOR_DESKTOP_USER_DIR = prevEnv;

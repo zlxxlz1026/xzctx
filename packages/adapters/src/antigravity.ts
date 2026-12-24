@@ -10,6 +10,7 @@ import type {
 } from "@xzctx/contract";
 import {
   createDiagnosticsTracker,
+  isAbsoluteAnyPlatform,
   readJsonlRecords,
   resolveHome,
   safeJsonObject,
@@ -129,7 +130,7 @@ function parseWorkspaceUriToPath(rawUris: unknown): string | undefined {
       } catch {
         // ignore
       }
-    } else if (uri.startsWith("/")) {
+    } else if (isAbsoluteAnyPlatform(uri)) {
       return uri;
     }
   }
@@ -310,9 +311,9 @@ function inferCwdFromToolArgs(args: Record<string, unknown> | undefined): string
   if (!args) return undefined;
   for (const k of ["Cwd", "cwd", "DirectoryPath", "Path", "TargetFile", "AbsolutePath"]) {
     const v = args[k];
-    if (typeof v !== "string" || !v.startsWith("/")) continue;
+    if (typeof v !== "string" || !isAbsoluteAnyPlatform(v)) continue;
     // Ignore antigravity internal brain/artifact paths
-    if (v.includes("/.gemini/antigravity/")) continue;
+    if (v.replace(/\\/g, "/").includes("/.gemini/antigravity/")) continue;
     try {
       if (fs.existsSync(v)) {
         return fs.statSync(v).isDirectory() ? v : path.dirname(v);

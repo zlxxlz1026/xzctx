@@ -1,12 +1,12 @@
 {
   "name": "xzctx",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Agent-friendly, zero-database JSONL session vault & cross-device Git sync for AI coding agents",
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.15.0"
   },
   "workspaces": [
     "packages/*"

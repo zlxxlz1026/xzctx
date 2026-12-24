@@ -18,6 +18,7 @@ export interface DeviceConfig {
 export interface WatermarkEntry {
   mtime_ms: number;
   size_bytes: number;
+  fingerprint?: string;
   canonical_id: string;
   rel_path: string;
   skipped_empty?: boolean;
@@ -115,6 +116,8 @@ export function initVault(opts: InitVaultOptions = {}): InitVaultResult {
       schema_version: CONTRACT_VERSION,
       default_profile: "default",
       profiles: {},
+      redact_patterns: [],
+      redact_literals: [],
     };
     writeFileAtomic(vaultConfigPath, `${JSON.stringify(cfg, null, 2)}\n`);
   }
@@ -180,6 +183,8 @@ export function loadVaultConfig(vaultDir: string): VaultConfig {
       schema_version: CONTRACT_VERSION,
       default_profile: "default",
       profiles: {},
+      redact_patterns: [],
+      redact_literals: [],
     };
   }
   const parsed = JSON.parse(fs.readFileSync(p, "utf8"));

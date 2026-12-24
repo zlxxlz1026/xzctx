@@ -10,6 +10,7 @@ import type {
 } from "@xzctx/contract";
 import {
   createDiagnosticsTracker,
+  isAbsoluteAnyPlatform,
   readJsonlRecords,
   resolveHome,
   resolveMungedCwd,
@@ -123,7 +124,7 @@ function loadWorkspaceStorageMap(userDir: string): Map<string, string> {
             : undefined;
       if (folder?.startsWith("file://")) {
         map.set(ent.name, fileURLToPath(folder));
-      } else if (folder?.startsWith("/")) {
+      } else if (folder && isAbsoluteAnyPlatform(folder)) {
         map.set(ent.name, folder);
       }
     } catch {
@@ -373,6 +374,39 @@ export class CursorAdapter implements SessionAdapter {
   private workspaceMapByUserDir = new Map<string, Map<string, string>>();
   private transcriptParentByChild = new Map<string, string>();
   private transcriptCwdByComposer = new Map<string, string>();
+  private batchOpen = false;
+  private cachedDbs = new Map<string, SqliteDatabase>();
+
+  open(): void {
+    this.batchOpen = true;
+  }
+
+  close(): void {
+    this.batchOpen = false;
+    for (const db of this.cachedDbs.values()) {
+      try {
+        db.close();
+      } catch {
+        // ignore close error
+      }
+    }
+    this.cachedDbs.clear();
+  }
+
+  private async acquireReadOnlyDb(
+    dbPath: string,
+  ): Promise<{ db: SqliteDatabase; owned: boolean } | null> {
+    if (this.batchOpen) {
+      const existing = this.cachedDbs.get(dbPath);
+      if (existing) return { db: existing, owned: false };
+      const opened = await openReadOnlySqlite(dbPath);
+      if (!opened) return null;
+      this.cachedDbs.set(dbPath, opened);
+      return { db: opened, owned: false };
+    }
+    const opened = await openReadOnlySqlite(dbPath);
+    return opened ? { db: opened, owned: true } : null;
+  }
 
   async *discover(opts?: DiscoverOptions): AsyncIterable<NativeSessionRef> {
     const home = resolveHome(opts?.homeDir);
@@ -432,8 +466,9 @@ export class CursorAdapter implements SessionAdapter {
       const wsMap = loadWorkspaceStorageMap(userDir);
       this.workspaceMapByUserDir.set(userDir, wsMap);
 
-      const db = await openReadOnlySqlite(vscdbPath);
-      if (db) {
+      const dbHandle = await this.acquireReadOnlyDb(vscdbPath);
+      if (dbHandle) {
+        const db = dbHandle.db;
         try {
           const tables = new Set(
             db
@@ -444,9 +479,8 @@ export class CursorAdapter implements SessionAdapter {
 
           if (tables.has("cursorDiskKV")) {
             // Compute per-composer bubble byte totals + max rowid in one fast pass.
-            // Using SUM(length) + MAX(rowid) solves two issues at once:
-            // 1) Exact stable size_bytes so unchanged composers skip via watermark;
-            // 2) Detects new bubbles even when Cursor skips bumping lastUpdatedAt (deja-vu #2159).
+            // Keeping true epoch `mtime_ms` separate from `fingerprint` avoids distorting
+            // timestamps while still detecting new bubbles when Cursor skips bumping lastUpdatedAt.
             const bubbleStatsByComposer = new Map<
               string,
               { count: number; totalBytes: number; maxRowId: number }
@@ -500,11 +534,9 @@ export class CursorAdapter implements SessionAdapter {
 
                 const updatedMs = Number(r.lastUpdatedAt ?? r.createdAt ?? 0);
                 const createdMs = Number(r.createdAt ?? updatedMs);
-                // Mix maxRowId into watermark mtime_ms? Better: keep mtime_ms as true timestamp
-                // and fold maxRowId into deterministic size_bytes only if needed, OR keep exact
-                // bubble bytes + bubble count so size_bytes accurately reflects content changes.
                 const exactSizeBytes =
                   fingerprintBytes + (bStat ? bStat.count : 0);
+                const fingerprint = `${updatedMs}:${bStat?.count ?? 0}:${fingerprintBytes}:${bStat?.maxRowId ?? 0}`;
                 const headerCache: ComposerHeaderCache = {
                   dbPath: vscdbPath,
                   composerId: cid,
@@ -530,8 +562,9 @@ export class CursorAdapter implements SessionAdapter {
                   agent: this.agent,
                   native_id: cid,
                   source_path: `${vscdbPath}#composer:${cid}`,
-                  mtime_ms: (updatedMs || createdMs || 0) + (bStat?.maxRowId ?? 0),
+                  mtime_ms: updatedMs || createdMs || 0,
                   size_bytes: exactSizeBytes,
+                  fingerprint,
                   parent_native_id: parentNativeId,
                   subagent_role: headerCache.subagentTypeName,
                 };
@@ -550,6 +583,7 @@ export class CursorAdapter implements SessionAdapter {
                 const bStat = bubbleStatsByComposer.get(cid);
                 if (!bStat || bStat.count === 0) continue;
                 const updatedMs = Number(r.lastUpdatedAt ?? r.createdAt ?? 0);
+                const fingerprint = `${updatedMs}:${bStat.count}:${bStat.totalBytes}:${bStat.maxRowId}`;
                 this.headersByComposer.set(cid, {
                   dbPath: vscdbPath,
                   composerId: cid,
@@ -561,15 +595,16 @@ export class CursorAdapter implements SessionAdapter {
                   agent: this.agent,
                   native_id: cid,
                   source_path: `${vscdbPath}#composer:${cid}`,
-                  mtime_ms: (updatedMs || 0) + bStat.maxRowId,
+                  mtime_ms: updatedMs || 0,
                   size_bytes: bStat.totalBytes + bStat.count,
+                  fingerprint,
                   parent_native_id: this.transcriptParentByChild.get(cid),
                 };
               }
             }
           }
         } finally {
-          db.close();
+          if (dbHandle.owned) db.close();
         }
       }
     }
@@ -598,8 +633,9 @@ export class CursorAdapter implements SessionAdapter {
     cid: string,
     ref: NativeSessionRef,
   ): Promise<RawExtractedSession | null> {
-    const db = await openReadOnlySqlite(dbPath);
-    if (!db) return null;
+    const dbHandle = await this.acquireReadOnlyDb(dbPath);
+    if (!dbHandle) return null;
+    const db = dbHandle.db;
 
     const diag = createDiagnosticsTracker();
     try {
@@ -755,7 +791,7 @@ export class CursorAdapter implements SessionAdapter {
         diagnostics: diag.finish(),
       };
     } finally {
-      db.close();
+      if (dbHandle.owned) db.close();
     }
   }
 

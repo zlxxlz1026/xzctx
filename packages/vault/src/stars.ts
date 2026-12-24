@@ -6,6 +6,7 @@ import {
   type StarRecord,
 } from "@xzctx/contract";
 import { getStarsPath, writeFileAtomic } from "./config.js";
+import { withVaultLockSync } from "./lock.js";
 import { resolveManifestEntryById } from "./manifest.js";
 
 export function loadStars(vaultDir: string): StarRecord[] {
@@ -36,18 +37,20 @@ export function starSession(
   vaultDir: string,
   idOrPrefix: string,
 ): StarSessionResult {
-  const { entry } = resolveManifestEntryById(vaultDir, idOrPrefix);
-  const stars = loadStars(vaultDir);
-  const existing = stars.find((s) => s.id === entry.id);
-  if (existing) {
-    return { entry, record: existing, already_starred: true };
-  }
-  const record: StarRecord = {
-    id: entry.id,
-    starred_at: new Date().toISOString(),
-  };
-  saveStars(vaultDir, [...stars, record]);
-  return { entry, record, already_starred: false };
+  return withVaultLockSync(vaultDir, "star", () => {
+    const { entry } = resolveManifestEntryById(vaultDir, idOrPrefix);
+    const stars = loadStars(vaultDir);
+    const existing = stars.find((s) => s.id === entry.id);
+    if (existing) {
+      return { entry, record: existing, already_starred: true };
+    }
+    const record: StarRecord = {
+      id: entry.id,
+      starred_at: new Date().toISOString(),
+    };
+    saveStars(vaultDir, [...stars, record]);
+    return { entry, record, already_starred: false };
+  });
 }
 
 export interface UnstarSessionResult {
@@ -60,53 +63,55 @@ export function unstarSession(
   vaultDir: string,
   idOrPrefix: string,
 ): UnstarSessionResult {
-  const stars = loadStars(vaultDir);
-  let targetId: string;
-  let resolvedEntry: ManifestEntry | undefined;
+  return withVaultLockSync(vaultDir, "unstar", () => {
+    const stars = loadStars(vaultDir);
+    let targetId: string;
+    let resolvedEntry: ManifestEntry | undefined;
 
-  try {
-    const { entry } = resolveManifestEntryById(vaultDir, idOrPrefix);
-    targetId = entry.id;
-    resolvedEntry = entry;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (!msg.startsWith("No session matching")) {
-      throw err;
+    try {
+      const { entry } = resolveManifestEntryById(vaultDir, idOrPrefix);
+      targetId = entry.id;
+      resolvedEntry = entry;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.startsWith("No session matching")) {
+        throw err;
+      }
+      const needle = idOrPrefix.trim().toLowerCase();
+      const starMatches = needle
+        ? stars.filter(
+            (s) =>
+              s.id.toLowerCase() === needle ||
+              s.id.toLowerCase().startsWith(needle) ||
+              s.id.replace(/^ses_/, "").toLowerCase().startsWith(needle),
+          )
+        : [];
+      if (starMatches.length === 0) {
+        throw err;
+      }
+      if (starMatches.length > 1) {
+        const sample = starMatches
+          .slice(0, 5)
+          .map((m) => m.id)
+          .join("\n  ");
+        throw new Error(
+          `Ambiguous session prefix "${idOrPrefix}" matched ${starMatches.length} starred sessions:\n  ${sample}`,
+        );
+      }
+      targetId = starMatches[0]!.id;
     }
-    const needle = idOrPrefix.trim().toLowerCase();
-    const starMatches = needle
-      ? stars.filter(
-          (s) =>
-            s.id.toLowerCase() === needle ||
-            s.id.toLowerCase().startsWith(needle) ||
-            s.id.replace(/^ses_/, "").toLowerCase().startsWith(needle),
-        )
-      : [];
-    if (starMatches.length === 0) {
-      throw err;
-    }
-    if (starMatches.length > 1) {
-      const sample = starMatches
-        .slice(0, 5)
-        .map((m) => m.id)
-        .join("\n  ");
-      throw new Error(
-        `Ambiguous session prefix "${idOrPrefix}" matched ${starMatches.length} starred sessions:\n  ${sample}`,
-      );
-    }
-    targetId = starMatches[0]!.id;
-  }
 
-  const next = stars.filter((s) => s.id !== targetId);
-  const removed = next.length !== stars.length;
-  if (removed) {
-    saveStars(vaultDir, next);
-  }
-  return {
-    id: targetId,
-    removed,
-    ...(resolvedEntry ? { entry: resolvedEntry } : {}),
-  };
+    const next = stars.filter((s) => s.id !== targetId);
+    const removed = next.length !== stars.length;
+    if (removed) {
+      saveStars(vaultDir, next);
+    }
+    return {
+      id: targetId,
+      removed,
+      ...(resolvedEntry ? { entry: resolvedEntry } : {}),
+    };
+  });
 }
 
 /**

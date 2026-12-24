@@ -202,10 +202,10 @@ export const App: React.FC = () => {
         const added = stats?.sync?.last_collected ?? 0;
         const syncErr = stats?.sync?.last_error;
         if (syncErr) {
-          pushToast(`Startup sync failed: ${syncErr}`, "error");
+          pushToast(`Startup collect failed: ${syncErr}`, "error");
         } else if (added > 0) {
           pushToast(
-            `Auto-synced ${added} updated session${added === 1 ? "" : "s"}`,
+            `Auto-collected ${added} updated session${added === 1 ? "" : "s"}`,
             "success",
           );
         }
@@ -795,13 +795,13 @@ export const App: React.FC = () => {
         const errors = report.totals.errors;
         if (collected > 0) {
           pushToast(
-            `Synced archive: ${collected} session${collected === 1 ? "" : "s"} collected${errors > 0 ? ` (${errors} errors)` : ""}`,
+            `Collected ${collected} session${collected === 1 ? "" : "s"}${errors > 0 ? ` (${errors} errors)` : ""}`,
             "success",
           );
         } else {
           pushToast(
             errors > 0
-              ? `Sync finished with ${errors} error${errors === 1 ? "" : "s"}`
+              ? `Collect finished with ${errors} error${errors === 1 ? "" : "s"}`
               : "Vault is already up to date",
             errors > 0 ? "error" : "success",
           );
@@ -813,7 +813,7 @@ export const App: React.FC = () => {
           pushToast("Collection already in progress", "default");
         } else {
           pushToast(
-            err instanceof Error ? err.message : "Sync failed",
+            err instanceof Error ? err.message : "Collection failed",
             "error",
           );
         }
@@ -1124,7 +1124,7 @@ export const App: React.FC = () => {
                       className="drift-banner-btn"
                       onClick={handleCollect}
                       disabled={collecting || serverSyncInProgress}
-                      title="Re-run incremental sync & schema check"
+                      title="Re-run incremental collection & schema check"
                     >
                       <RefreshCw
                         size={12}
@@ -1132,7 +1132,7 @@ export const App: React.FC = () => {
                           collecting || serverSyncInProgress ? "spin" : undefined
                         }
                       />
-                      <span>Re-sync</span>
+                      <span>Re-collect</span>
                     </button>
                     <button
                       type="button"
@@ -1142,7 +1142,7 @@ export const App: React.FC = () => {
                           stats.health.updated_at ?? "alert",
                         )
                       }
-                      title="Dismiss until next sync"
+                      title="Dismiss until next collect"
                       aria-label="Dismiss schema drift alert"
                     >
                       <X size={14} />

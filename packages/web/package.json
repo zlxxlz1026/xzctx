@@ -1,6 +1,6 @@
 {
   "name": "@xzctx/web",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local web session viewer server and SPA for xzctx",
   "license": "MIT",
   "type": "module",

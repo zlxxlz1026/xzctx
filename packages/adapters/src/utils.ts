@@ -168,16 +168,37 @@ export async function* walkFiles(
 }
 
 /**
- * Resolve a munged directory name (like "Users-alice-Desktop-workspace"
- * or "-Users-alice-projects-my-app") back to an existing filesystem path
- * by greedily matching real directories at each level (handles hyphens & spaces).
+ * Cross-platform absolute path check (POSIX `/...` or Windows `C:\...` / `C:/...`).
+ */
+export function isAbsoluteAnyPlatform(filePath: string): boolean {
+  return filePath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(filePath);
+}
+
+/**
+ * Resolve a munged directory name (like "Users-alice-Desktop-workspace",
+ * "-Users-alice-projects-my-app", or Windows "C--Users-alice-work-app")
+ * back to an existing filesystem path by greedily matching real directories
+ * at each level (handles hyphens, spaces, and Windows drive roots).
  */
 export function resolveMungedCwd(munged: string): string | undefined {
   const cleaned = munged.replace(/^--+|--+$/g, "").replace(/^-+/, "");
   if (!cleaned) return undefined;
 
-  const tokens = cleaned.split("-");
-  let current: string = path.sep;
+  let rootPrefix: string = path.sep;
+  let remainder = cleaned;
+
+  // Handle Windows drive-letter prefix (e.g. "C--Users-alice-app" or "C-Users-alice-app")
+  const winDriveMatch = cleaned.match(/^([A-Za-z])(?:--|-)(.+)$/);
+  if (winDriveMatch) {
+    const driveRoot = `${winDriveMatch[1]!.toUpperCase()}:\\`;
+    if (process.platform === "win32" || fs.existsSync(driveRoot)) {
+      rootPrefix = driveRoot;
+      remainder = winDriveMatch[2]!;
+    }
+  }
+
+  const tokens = remainder.split("-").filter(Boolean);
+  let current: string = rootPrefix;
   let idx = 0;
 
   while (idx < tokens.length) {
@@ -197,7 +218,10 @@ export function resolveMungedCwd(munged: string): string | undefined {
       const hyphenCand = span.join("-");
       const spaceCand = span.join(" ");
       const hit = entries.find(
-        (e) => e === hyphenCand || e === spaceCand || e.replace(/[.\s]/g, "-") === hyphenCand,
+        (e) =>
+          e === hyphenCand ||
+          e === spaceCand ||
+          e.replace(/[.\s]/g, "-") === hyphenCand,
       );
       if (hit) {
         matchedNext = path.join(current, hit);
@@ -207,17 +231,21 @@ export function resolveMungedCwd(munged: string): string | undefined {
     }
 
     if (!matchedNext) {
-      // Fallback: join remaining tokens with /
-      const rest = tokens.slice(idx).join("/");
+      // Fallback: join remaining tokens with OS separator
+      const rest = tokens.slice(idx).join(path.sep);
       const guess = path.join(current, rest);
-      return fs.existsSync(guess) ? guess : current === path.sep ? undefined : current;
+      return fs.existsSync(guess)
+        ? guess
+        : current === rootPrefix
+          ? undefined
+          : current;
     }
 
     current = matchedNext;
     idx = matchedEnd;
   }
 
-  return current === path.sep ? undefined : current;
+  return current === rootPrefix ? undefined : current;
 }
 
 export function resolveHome(homeDir?: string): string {

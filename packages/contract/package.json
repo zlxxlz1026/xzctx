@@ -1,6 +1,6 @@
 {
   "name": "@xzctx/contract",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Canonical JSONL v1 schema, identity, sanitizer, retention profiles, and semantic merger for xzctx",
   "license": "MIT",
   "type": "module",

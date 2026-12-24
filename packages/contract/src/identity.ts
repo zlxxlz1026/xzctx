@@ -23,13 +23,18 @@ export function computeEventId(params: {
   nativeId: string;
   nativeEventId?: string;
   subIndex?: number;
+  /** Occurrence index for identical no-ID events (preferred over global seq for insertion stability). */
+  occurrence?: number;
   seq: number;
+  ts?: string;
   type: string;
   textHint?: string;
 }): string {
   const key = params.nativeEventId
-    ? `${params.nativeId}:${params.nativeEventId}:${params.subIndex ?? 0}`
-    : `${params.nativeId}:${params.seq}:${params.type}:${(params.textHint ?? "").slice(0, 200)}`;
+    ? `${params.nativeId}:${params.nativeEventId}:${params.type}:${params.subIndex ?? 0}`
+    : params.occurrence !== undefined
+      ? `${params.nativeId}:noid:${params.type}:${params.ts ?? ""}:${(params.textHint ?? "").slice(0, 200)}:${params.occurrence}`
+      : `${params.nativeId}:${params.seq}:${params.type}:${(params.textHint ?? "").slice(0, 200)}`;
   return `e_${sha256Hex(key).slice(0, 12)}`;
 }
 
@@ -38,22 +43,26 @@ export function normalizeGitRemoteUrl(rawUrl: string): string {
   // Remove trailing .git and trailing slashes
   u = u.replace(/\/+$/, "").replace(/\.git$/i, "");
 
-  // Handle SCP-like syntax: git@github.com:org/repo
-  const scpMatch = u.match(/^(?:[^@]+@)?([^:/]+):(.+)$/);
+  // Handle SCP-like syntax: git@github.com:org/repo or user:pass@host:org/repo
+  const scpMatch = u.match(/^(?:[^/@]+@)?([^:/@]+):(.+)$/);
   if (scpMatch && !u.includes("://")) {
     const host = scpMatch[1]!.toLowerCase();
     const repoPath = scpMatch[2]!.replace(/^\/+/, "");
     return `${host}/${repoPath}`.toLowerCase();
   }
 
-  // Handle URL syntax: https://user@github.com:443/org/repo or ssh://git@host:22/org/repo
+  // Handle URL syntax: https://user:pass@github.com:443/org/repo or ssh://git@host:22/org/repo
   try {
     const parsed = new URL(u);
     const host = parsed.hostname.toLowerCase();
     const repoPath = parsed.pathname.replace(/^\/+/, "").replace(/\/+$/, "");
     return `${host}/${repoPath}`.toLowerCase();
   } catch {
-    return u.toLowerCase().replace(/[^a-z0-9._/-]+/g, "-");
+    // Never leak embedded credentials in fallback path
+    const stripped = u
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+      .replace(/^[^/@\s]+@/, "");
+    return stripped.toLowerCase().replace(/[^a-z0-9._/-]+/g, "-");
   }
 }
 
@@ -111,6 +120,15 @@ export function slugifyTitle(title: string | undefined, maxChars = 36): string {
     .replace(/-+$/g, "");
 }
 
+export interface ResolveProjectOptions {
+  /**
+   * When true, also queries the live `git HEAD` branch and commit SHA on disk.
+   * Defaults to false so historical sessions without native Git metadata are not
+   * retroactively stamped with today's branch/commit.
+   */
+  includeLiveHead?: boolean;
+}
+
 /**
  * Three-tier project identity resolver:
  * L1: normalized Git origin remote URL (e.g. "github.com/you/xzcode")
@@ -120,13 +138,15 @@ export function slugifyTitle(title: string | undefined, maxChars = 36): string {
 export function resolveProjectIdentity(
   cwdAbs: string | undefined,
   deviceId: string,
+  opts: ResolveProjectOptions = {},
 ): ProjectResolution {
   if (!cwdAbs || !cwdAbs.trim()) {
     return { project_id: `untracked/${slugifySegment(deviceId)}/unknown` };
   }
 
   const normalizedCwd = path.resolve(cwdAbs);
-  const cacheKey = `${deviceId}::${normalizedCwd}`;
+  const includeLiveHead = Boolean(opts.includeLiveHead);
+  const cacheKey = `${deviceId}::${includeLiveHead ? "live" : "hist"}::${normalizedCwd}`;
   const cached = gitResolutionCache.get(cacheKey);
   if (cached) return cached;
 
@@ -136,8 +156,12 @@ export function resolveProjectIdentity(
     const repoRoot = runGit(normalizedCwd, ["rev-parse", "--show-toplevel"]);
     if (repoRoot) {
       const remote = runGit(repoRoot, ["remote", "get-url", "origin"]);
-      const branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
-      const commit = runGit(repoRoot, ["rev-parse", "--short=8", "HEAD"]);
+      const branch = includeLiveHead
+        ? runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"])
+        : undefined;
+      const commit = includeLiveHead
+        ? runGit(repoRoot, ["rev-parse", "--short=8", "HEAD"])
+        : undefined;
       const rel = path.relative(repoRoot, normalizedCwd).split(path.sep).join("/");
       const cwdRel = rel && rel !== "." ? rel : undefined;
 
@@ -160,8 +184,8 @@ export function resolveProjectIdentity(
       const result: ProjectResolution = {
         project_id: projectId,
         cwd_rel: cwdRel,
-        git_branch: branch,
-        git_commit: commit,
+        ...(branch ? { git_branch: branch } : {}),
+        ...(commit ? { git_commit: commit } : {}),
         repo_root: repoRoot,
       };
       gitResolutionCache.set(cacheKey, result);

@@ -421,10 +421,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onClick={onCollect}
             disabled={collecting}
             aria-busy={collecting}
-            title="Collect new & updated sessions from local agents"
+            title="Collect new & updated sessions from local agents (local only; use `xzctx sync` for Git)"
           >
             <RefreshCw size={12} className={collecting ? "spin" : undefined} />
-            <span>{collecting ? "Syncing" : "Sync"}</span>
+            <span>{collecting ? "Collecting" : "Collect"}</span>
           </button>
         </div>
 
@@ -486,7 +486,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 })
               ) : (
                 <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                  No agent health snapshot recorded yet. Click Sync to collect.
+                  No agent health snapshot recorded yet. Click Collect to scan.
                 </div>
               )}
             </div>

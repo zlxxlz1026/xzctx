@@ -6,8 +6,10 @@ import {
   projectSession,
   resolveProfile,
   serializeCanonicalJsonl,
+  type DriftAlert,
 } from "@xzctx/contract";
 import {
+  auditVault,
   collectSessions,
   deleteSession,
   findSessions,
@@ -24,7 +26,21 @@ import {
   unstarSession,
 } from "@xzctx/vault";
 import { startWebServer } from "@xzctx/web";
-import type { DriftAlert } from "@xzctx/contract";
+
+let cachedCliVersion: string | undefined;
+function getCliVersion(): string {
+  if (cachedCliVersion) return cachedCliVersion;
+  try {
+    const pkgPath = new URL("../package.json", import.meta.url);
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+      version?: string;
+    };
+    cachedCliVersion = parsed.version ?? "0.1.1";
+  } catch {
+    cachedCliVersion = "0.1.1";
+  }
+  return cachedCliVersion;
+}
 
 function printDriftAlerts(alerts: DriftAlert[]): void {
   if (alerts.length === 0) {
@@ -68,30 +84,57 @@ function openInBrowser(url: string): void {
   }
 }
 
-function parseFlags(args: string[]): {
+interface CommandFlagSpec {
+  booleans: ReadonlySet<string>;
+  values: ReadonlySet<string>;
+}
+
+const COMMON_BOOLEANS = ["help", "h", "json"] as const;
+const COMMON_VALUES = ["vault"] as const;
+
+function makeSpec(
+  booleans: string[],
+  values: string[],
+): CommandFlagSpec {
+  return {
+    booleans: new Set([...COMMON_BOOLEANS, ...booleans]),
+    values: new Set([...COMMON_VALUES, ...values]),
+  };
+}
+
+const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
+  init: makeSpec([], ["device", "remote"]),
+  collect: makeSpec(["dry-run", "force", "strict"], ["agent", "profile", "limit"]),
+  doctor: makeSpec(["strict"], ["agent", "sample", "limit"]),
+  audit: makeSpec(["staged", "all", "strict"], []),
+  find: makeSpec(
+    ["paths", "subagents", "starred"],
+    ["agent", "project", "device", "since", "sort", "limit"],
+  ),
+  star: makeSpec([], []),
+  unstar: makeSpec([], []),
+  rm: makeSpec([], []),
+  delete: makeSpec([], []),
+  restore: makeSpec(["list", "collect"], []),
+  show: makeSpec([], ["profile", "format", "o", "out"]),
+  export: makeSpec([], ["profile", "format", "o", "out"]),
+  sync: makeSpec(["no-push", "dry-run", "force-push-secrets"], []),
+  stats: makeSpec([], []),
+  web: makeSpec(["no-open", "no-sync"], ["host", "port", "p"]),
+  ui: makeSpec(["no-open", "no-sync"], ["host", "port", "p"]),
+};
+
+function parseFlags(
+  cmd: string,
+  args: string[],
+): {
   positionals: string[];
   flags: Record<string, string | boolean>;
+  error?: string;
 } {
+  const spec = COMMAND_FLAG_SPECS[cmd];
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
-  const booleanFlags = new Set([
-    "dry-run",
-    "force",
-    "json",
-    "paths",
-    "subagents",
-    "starred",
-    "list",
-    "collect",
-    "no-push",
-    "no-open",
-    "no-sync",
-    "strict",
-    "help",
-    "h",
-    "version",
-    "v",
-  ]);
 
   for (let i = 0; i < args.length; i++) {
     const token = args[i]!;
@@ -99,37 +142,91 @@ function parseFlags(args: string[]): {
       positionals.push(...args.slice(i + 1));
       break;
     }
-    if (token.startsWith("--")) {
+
+    if (token.startsWith("--") && token.length > 2) {
       const eq = token.indexOf("=");
-      if (eq !== -1) {
-        flags[token.slice(2, eq)] = token.slice(eq + 1);
-      } else {
-        const key = token.slice(2);
-        if (booleanFlags.has(key)) {
+      const key = eq !== -1 ? token.slice(2, eq) : token.slice(2);
+      const inlineVal = eq !== -1 ? token.slice(eq + 1) : undefined;
+
+      if (spec && !spec.booleans.has(key) && !spec.values.has(key)) {
+        return {
+          positionals,
+          flags,
+          error: `Unknown option "--${key}" for "xzctx ${cmd}". Run "xzctx --help".`,
+        };
+      }
+
+      if (spec?.booleans.has(key)) {
+        if (inlineVal !== undefined) {
+          if (inlineVal === "true" || inlineVal === "1") flags[key] = true;
+          else if (inlineVal === "false" || inlineVal === "0") flags[key] = false;
+          else {
+            return {
+              positionals,
+              flags,
+              error: `Flag "--${key}" does not accept value "${inlineVal}".`,
+            };
+          }
+        } else {
           flags[key] = true;
+        }
+      } else {
+        if (inlineVal !== undefined) {
+          flags[key] = inlineVal;
         } else {
           const next = args[i + 1];
-          if (next !== undefined && !next.startsWith("-")) {
-            flags[key] = next;
-            i += 1;
-          } else {
-            flags[key] = true;
+          const nextIsKnownFlag =
+            next !== undefined &&
+            ((next.startsWith("--") &&
+              next.length > 2 &&
+              spec &&
+              (spec.booleans.has(next.slice(2).split("=")[0]!) ||
+                spec.values.has(next.slice(2).split("=")[0]!))) ||
+              (next.startsWith("-") &&
+                next.length === 2 &&
+                spec &&
+                (spec.booleans.has(next.slice(1)) ||
+                  spec.values.has(next.slice(1)))));
+          if (next === undefined || nextIsKnownFlag) {
+            return {
+              positionals,
+              flags,
+              error: `Option "--${key}" requires a value.`,
+            };
           }
+          flags[key] = next;
+          i += 1;
         }
       }
     } else if (token.startsWith("-") && token.length === 2) {
       const key = token.slice(1);
-      if (booleanFlags.has(key)) {
+      if (spec && !spec.booleans.has(key) && !spec.values.has(key)) {
+        return {
+          positionals,
+          flags,
+          error: `Unknown option "-${key}" for "xzctx ${cmd}". Run "xzctx --help".`,
+        };
+      }
+      if (spec?.booleans.has(key)) {
         flags[key] = true;
       } else {
         const next = args[i + 1];
-        if (next !== undefined && !next.startsWith("-")) {
-          flags[key] = next;
-          i += 1;
-        } else {
-          flags[key] = true;
+        if (next === undefined) {
+          return {
+            positionals,
+            flags,
+            error: `Option "-${key}" requires a value.`,
+          };
         }
+        flags[key] = next;
+        i += 1;
       }
+    } else if (token.startsWith("-") && token.length > 2) {
+      return {
+        positionals,
+        flags,
+        error: `Unknown option "${token}" for "xzctx ${cmd}". Run "xzctx --help".`,
+      };
     } else {
       positionals.push(token);
     }
@@ -157,14 +254,15 @@ Usage:
 Commands:
   init [dir]      Initialize a local xzctx vault (default: ~/.xzctx)
   collect         Extract & sanitize sessions from local coding agents
-  find [query]    Search sessions by metadata & content (--starred, --sort recent|turns, --paths)
+  find [query]    Search sessions by metadata & content (--starred, --sort recent|turns, --since 7d, --paths)
   show <id>       Print a session in jsonl or md (supports --profile default|slim|dialogue)
   export <id>     Export a projected session to stdout or a file (-o <path>)
   star <id>       Star / pin a session (stored in Git-tracked stars.jsonl)
   unstar <id>     Remove star from a session
   rm <id>         Safely delete a session via tombstone (alias: delete; native files untouched)
   restore <id>    Remove tombstone so a deleted session can be re-collected (--list, --collect)
-  sync            Commit sessions/ & root state, auto-merge JSONL conflicts, and push via Git
+  sync            Commit sessions/ & root state, auto-merge conflicts, audit secrets, and push via Git
+  audit           Scan vaulted sessions for leaked secrets, custom rules, or unstripped home paths
   doctor          Audit native agent formats for schema drift, silent drops, or new file types
   stats           Show vault session counts & storage breakdown by agent
   web             Launch local web session viewer & REST API (alias: ui; --port, --host, --no-open, --no-sync)
@@ -173,9 +271,10 @@ Common Options:
   --vault <dir>   Override vault directory (or set XZCTX_VAULT_DIR)
   --agent <list>  Filter by agent(s), e.g. claude-code,codex,xzcode
   --profile <p>   Retention profile: default | slim | dialogue | <custom>
-  --strict        Exit non-zero (code 2) if high-severity schema drift is detected
+  --strict        Exit non-zero (code 2) on high-severity drift (collect/doctor) or secret findings (audit)
   --json          Machine-readable JSON output
   --help, -h      Show help
+  --version, -v   Show version
 `;
 
 export async function runCli(argv: string[]): Promise<number> {
@@ -185,11 +284,21 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
   if (cmd === "--version" || cmd === "-v") {
-    process.stdout.write("xzctx 0.1.0\n");
+    process.stdout.write(`xzctx ${getCliVersion()}\n`);
     return 0;
   }
 
-  const { positionals, flags } = parseFlags(rest);
+  if (!COMMAND_FLAG_SPECS[cmd]) {
+    process.stderr.write(`Unknown command: "${cmd}"\n\n${HELP_TEXT}`);
+    return 1;
+  }
+
+  const parsed = parseFlags(cmd, rest);
+  if (parsed.error) {
+    process.stderr.write(`xzctx error: ${parsed.error}\n`);
+    return 1;
+  }
+  const { positionals, flags } = parsed;
   if (boolFlag(flags, "help", "h")) {
     process.stdout.write(HELP_TEXT);
     return 0;
@@ -211,6 +320,11 @@ export async function runCli(argv: string[]): Promise<number> {
         process.stdout.write(
           `Initialized xzctx vault at ${res.vaultDir}\n  device: ${res.deviceId}\n  git: ${res.gitInitialized ? "ready" : "disabled"}${res.remote ? `\n  remote: ${res.remote}` : ""}\n`,
         );
+        if (res.remote) {
+          process.stdout.write(
+            `  note: ensure this remote Git repository is PRIVATE before running "xzctx sync".\n`,
+          );
+        }
       }
       return 0;
     }
@@ -228,35 +342,35 @@ export async function runCli(argv: string[]): Promise<number> {
 
       if (boolFlag(flags, "json")) {
         process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-        return 0;
+      } else {
+        const mode = report.dry_run ? " (dry-run)" : "";
+        process.stdout.write(
+          `xzctx collect${mode} · vault=${report.vault_dir} · profile=${report.profile}\n\n`,
+        );
+        for (const s of report.by_agent) {
+          const ratio =
+            s.raw_bytes > 0
+              ? `${((1 - s.vault_bytes / s.raw_bytes) * 100).toFixed(1)}% saved`
+              : "n/a";
+          const deletedPart =
+            (s.skipped_deleted ?? 0) > 0 ? `  deleted=${s.skipped_deleted}` : "";
+          process.stdout.write(
+            `  ${s.agent.padEnd(13)} discovered=${String(s.discovered).padStart(3)}  collected=${String(s.collected).padStart(3)} (sub:${s.subagents})  unchanged=${s.skipped_unchanged}  empty=${s.skipped_empty}${deletedPart}  ${formatBytes(s.raw_bytes)} -> ${formatBytes(s.vault_bytes)} (${ratio})\n`,
+          );
+        }
+        const t = report.totals;
+        const totalRatio =
+          t.raw_bytes > 0
+            ? `${((1 - t.vault_bytes / t.raw_bytes) * 100).toFixed(1)}% saved`
+            : "n/a";
+        const totalDeletedPart =
+          (t.skipped_deleted ?? 0) > 0 ? `, deleted=${t.skipped_deleted}` : "";
+        process.stdout.write(
+          `\nTotal: collected=${t.collected} (subagents=${t.subagents}), unchanged=${t.skipped_unchanged}, empty=${t.skipped_empty}${totalDeletedPart}, errors=${t.errors} | ${formatBytes(t.raw_bytes)} -> ${formatBytes(t.vault_bytes)} (${totalRatio})\n`,
+        );
+        printDriftAlerts(report.alerts);
       }
 
-      const mode = report.dry_run ? " (dry-run)" : "";
-      process.stdout.write(
-        `xzctx collect${mode} · vault=${report.vault_dir} · profile=${report.profile}\n\n`,
-      );
-      for (const s of report.by_agent) {
-        const ratio =
-          s.raw_bytes > 0
-            ? `${((1 - s.vault_bytes / s.raw_bytes) * 100).toFixed(1)}% saved`
-            : "n/a";
-        const deletedPart =
-          (s.skipped_deleted ?? 0) > 0 ? `  deleted=${s.skipped_deleted}` : "";
-        process.stdout.write(
-          `  ${s.agent.padEnd(13)} discovered=${String(s.discovered).padStart(3)}  collected=${String(s.collected).padStart(3)} (sub:${s.subagents})  unchanged=${s.skipped_unchanged}  empty=${s.skipped_empty}${deletedPart}  ${formatBytes(s.raw_bytes)} -> ${formatBytes(s.vault_bytes)} (${ratio})\n`,
-        );
-      }
-      const t = report.totals;
-      const totalRatio =
-        t.raw_bytes > 0
-          ? `${((1 - t.vault_bytes / t.raw_bytes) * 100).toFixed(1)}% saved`
-          : "n/a";
-      const totalDeletedPart =
-        (t.skipped_deleted ?? 0) > 0 ? `, deleted=${t.skipped_deleted}` : "";
-      process.stdout.write(
-        `\nTotal: collected=${t.collected} (subagents=${t.subagents}), unchanged=${t.skipped_unchanged}, empty=${t.skipped_empty}${totalDeletedPart}, errors=${t.errors} | ${formatBytes(t.raw_bytes)} -> ${formatBytes(t.vault_bytes)} (${totalRatio})\n`,
-      );
-      printDriftAlerts(report.alerts);
       if (
         boolFlag(flags, "strict") &&
         report.alerts.some((a) => a.severity === "error")
@@ -298,6 +412,37 @@ export async function runCli(argv: string[]): Promise<number> {
         boolFlag(flags, "strict") &&
         doc.alerts.some((a) => a.severity === "error")
       ) {
+        return 2;
+      }
+      return 0;
+    }
+
+    case "audit": {
+      const stagedOnly = boolFlag(flags, "staged") && !boolFlag(flags, "all");
+      const report = auditVault({ vaultDir, stagedOnly });
+      if (boolFlag(flags, "json")) {
+        process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `xzctx audit · scope=${report.scope} · scanned=${report.files_scanned} file(s) · high=${report.high_count} · medium=${report.medium_count}\n`,
+        );
+        if (report.findings.length === 0) {
+          process.stdout.write("Privacy Audit: CLEAN (0 findings)\n");
+        } else {
+          for (const f of report.findings.slice(0, 50)) {
+            const tag = f.severity === "high" ? "HIGH" : "MED ";
+            process.stdout.write(
+              `  [${tag}] ${f.rel_path}:${f.line} · ${f.rule} · ${f.sample}\n`,
+            );
+          }
+          if (report.findings.length > 50) {
+            process.stdout.write(
+              `  ... and ${report.findings.length - 50} more finding(s) (use --json for full list)\n`,
+            );
+          }
+        }
+      }
+      if (boolFlag(flags, "strict") && report.high_count > 0) {
         return 2;
       }
       return 0;
@@ -561,12 +706,17 @@ export async function runCli(argv: string[]): Promise<number> {
         vaultDir,
         noPush: boolFlag(flags, "no-push"),
         dryRun: boolFlag(flags, "dry-run"),
+        forcePushSecrets: boolFlag(flags, "force-push-secrets"),
       });
       if (boolFlag(flags, "json")) {
         process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       } else {
+        const dedupLine =
+          res.deduplicated_sessions && res.deduplicated_sessions.length > 0
+            ? `\n  deduped:   ${res.deduplicated_sessions.length} session(s)`
+            : "";
         process.stdout.write(
-          `xzctx sync · vault=${res.vault_dir}\n  committed: ${res.committed ? res.commit_message : "no changes"}\n  pulled:    ${res.pulled}\n  merged:    ${res.conflicts_auto_merged.length} conflict(s)\n  pushed:    ${res.pushed}\n  manifest:  ${res.manifest_sessions} sessions indexed\n`,
+          `xzctx sync · vault=${res.vault_dir}\n  committed: ${res.committed ? res.commit_message : "no changes"}\n  pulled:    ${res.pulled}\n  merged:    ${res.conflicts_auto_merged.length} conflict(s)${dedupLine}\n  pushed:    ${res.pushed}\n  manifest:  ${res.manifest_sessions} sessions indexed\n`,
         );
       }
       return 0;
@@ -629,19 +779,19 @@ export async function runCli(argv: string[]): Promise<number> {
       const portRaw = strFlag(flags, "port", "p");
       let explicitPort: number | undefined;
       if (portRaw !== undefined) {
-        const parsed = Number.parseInt(portRaw, 10);
+        const parsedPort = Number.parseInt(portRaw, 10);
         if (
           !/^\d+$/.test(portRaw.trim()) ||
-          !Number.isInteger(parsed) ||
-          parsed < 0 ||
-          parsed > 65535
+          !Number.isInteger(parsedPort) ||
+          parsedPort < 0 ||
+          parsedPort > 65535
         ) {
           process.stderr.write(
             `Invalid --port value: "${portRaw}". Expected an integer between 0 and 65535.\n`,
           );
           return 1;
         }
-        explicitPort = parsed;
+        explicitPort = parsedPort;
       }
 
       const syncOnStart = !boolFlag(flags, "no-sync");
@@ -654,7 +804,7 @@ export async function runCli(argv: string[]): Promise<number> {
         onBackgroundSyncDone: (report, err) => {
           if (err) {
             process.stderr.write(
-              `  background sync failed: ${err instanceof Error ? err.message : String(err)}\n`,
+              `  background collect failed: ${err instanceof Error ? err.message : String(err)}\n`,
             );
             return;
           }
@@ -670,7 +820,7 @@ export async function runCli(argv: string[]): Promise<number> {
           } else {
             parts.push("schema OK");
           }
-          process.stdout.write(`  sync: ${parts.join(" · ")}\n`);
+          process.stdout.write(`  collect: ${parts.join(" · ")}\n`);
           if (report.alerts.length > 0) {
             printDriftAlerts(report.alerts);
           }
@@ -678,7 +828,7 @@ export async function runCli(argv: string[]): Promise<number> {
       });
 
       process.stdout.write(
-        `xzctx web · listening at ${handle.url}\n  vault: ${handle.vaultDir}${syncOnStart ? "\n  sync: checking for new sessions & schema drift in background..." : ""}\n  Press Ctrl+C to stop\n`,
+        `xzctx web · listening at ${handle.url}\n  vault: ${handle.vaultDir}${syncOnStart ? "\n  collect: checking for new sessions & schema drift in background..." : ""}\n  Press Ctrl+C to stop\n`,
       );
 
       if (!boolFlag(flags, "no-open")) {
