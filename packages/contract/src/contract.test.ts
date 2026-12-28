@@ -6,6 +6,7 @@ import {
   cleanSessionTitle,
   computeRelativeChildPath,
   computeSessionId,
+  estimateTokens,
   exportToHandoffMarkdown,
   exportToMarkdown,
   formatTurnRanges,
@@ -846,5 +847,250 @@ describe("@xzctx/contract sanitization & retention", () => {
     assert.ok(md.includes("`#auth`"));
     assert.ok(md.includes("uncommitted local edits"));
     assert.ok(md.includes("Turn 2 updated login.ts successfully."));
+  });
+
+  it("redacts opaque secrets in structured tool args and checkpoint.data using key+value context before truncation", () => {
+    const opaqueApiKey = ["plain", "opaque", "apikey", "9876543210"].join("_");
+    const longOpaqueApiKey = ["opaque", "long", "secret", "x".repeat(1600)].join("_");
+    const opaqueAwsSecret = ["AbCdEf0123456789", "XyZwVu9876543210", "PqRs"].join("");
+    const opaqueBasic = ["dXNlcjpwYXNz", "d29yZDEyMzQ1Ng=="].join("");
+    const opaqueCookie = ["session_id=", "abcdef1234567890abcdef"].join("");
+    const opaqueKvSecret = ["nested", "client", "secret", "value99"].join("_");
+    const opaquePassword = ["my", "db", "pass", "99887766"].join("_");
+    const opaqueToken = ["opaque", "runtime", "token", "44556677"].join("_");
+
+    const session = sanitizeSession(
+      {
+        agent: "claude-code",
+        native_id: "structured-secrets-1",
+        cwd_abs: "/Users/alice/app",
+        events: [
+          { type: "user", text: "Deploy service with env vars" },
+          {
+            type: "tool_call",
+            call_id: "tc_env",
+            name: "run_command",
+            args: {
+              command: "npm run deploy",
+              password: opaquePassword,
+              max_tokens: 4096,
+              next_page_token: "cursor_page_token_abcdef1234",
+              env: {
+                API_KEY: opaqueApiKey,
+                LONG_API_KEY: longOpaqueApiKey,
+                AWS_SECRET_ACCESS_KEY: opaqueAwsSecret,
+                SECRET_KEY_BASE: opaqueKvSecret,
+                TOKEN: opaqueToken,
+                REF_VAR: "$API_KEY",
+                NODE_REF: "process.env.API_KEY",
+                DOCS_URL: "https://docs.example.com/api-keys",
+              },
+              headers: {
+                Authorization: `Basic ${opaqueBasic}`,
+                "X-API-Key": opaqueApiKey,
+                Cookie: opaqueCookie,
+              },
+              pairs: [{ name: "CLIENT_SECRET", value: opaqueKvSecret }],
+            },
+          },
+          {
+            type: "checkpoint",
+            kind: "note",
+            text: "Saved config",
+            data: {
+              auth: {
+                apiKey: opaqueApiKey,
+                token: opaqueToken,
+              },
+            },
+          },
+          { type: "assistant", text: "Deployment triggered." },
+        ],
+      },
+      {
+        device: "mbp",
+        project_id: "github.com/alice/app",
+        homeDir: "/Users/alice",
+      },
+    )!;
+
+    const serialized = serializeCanonicalJsonl(session);
+    // Zero raw secrets may survive in serialized JSONL
+    for (const secret of [
+      opaqueApiKey,
+      "x".repeat(60),
+      opaqueAwsSecret,
+      opaqueBasic,
+      "abcdef1234567890abcdef",
+      opaqueKvSecret,
+      opaquePassword,
+      opaqueToken,
+    ]) {
+      assert.equal(
+        serialized.includes(secret),
+        false,
+        `Secret leaked into serialized JSONL: ${secret.slice(0, 12)}...`,
+      );
+    }
+
+    // Serialized JSONL must also pass line-based scanSecrets cleanly (parity with auditVault)
+    for (const line of serialized.trim().split("\n")) {
+      const hits = scanSecrets(line).filter((h) => h.severity === "high");
+      assert.deepEqual(hits, [], `Unexpected high-severity audit hit on sanitized line: ${JSON.stringify(hits)}`);
+    }
+
+    // Harmless references and non-secret metadata must NOT be falsely redacted
+    const tc = session.events.find((e) => e.type === "tool_call")!;
+    assert.equal(tc.type, "tool_call");
+    assert.equal(tc.args?.max_tokens, 4096);
+    assert.equal(tc.args?.next_page_token, "cursor_page_token_abcdef1234");
+    const envObj = tc.args?.env as Record<string, unknown>;
+    assert.equal(envObj.API_KEY, "[REDACTED]");
+    assert.equal(envObj.LONG_API_KEY, "[REDACTED]");
+    assert.equal(envObj.AWS_SECRET_ACCESS_KEY, "[REDACTED_AWS_SECRET]");
+    assert.equal(envObj.REF_VAR, "$API_KEY");
+    assert.equal(envObj.NODE_REF, "process.env.API_KEY");
+    assert.equal(envObj.DOCS_URL, "https://docs.example.com/api-keys");
+  });
+
+  it("enforces maxTokens accurately on long CJK text using UTF-8 byte token estimation", () => {
+    const cjkBody = "这是一段用于测试中文长会话交接预算裁剪的示例内容。".repeat(250); // ~6000 CJK chars (~18KB UTF-8, ~4500+ tokens)
+    const session = sanitizeSession(
+      {
+        agent: "codex",
+        native_id: "cjk-budget-1",
+        created_at: "2026-12-23T10:00:00Z",
+        events: [
+          { type: "user", ts: "2026-12-23T10:00:01Z", text: "请总结这个模块的设计。" },
+          { type: "assistant", ts: "2026-12-23T10:00:05Z", text: cjkBody },
+        ],
+      },
+      { device: "mbp", project_id: "github.com/alice/app" },
+    )!;
+
+    const fullMd = exportToMarkdown(session);
+    assert.ok(estimateTokens(fullMd) > 4000);
+
+    const trimmed = trimSessionToBudget(session, { maxTokens: 2000 });
+    assert.equal(trimmed.trimmed, true);
+    const finalMd = exportToMarkdown(trimmed.session);
+    assert.ok(
+      estimateTokens(finalMd) <= 2000,
+      `Expected <= 2000 tokens for CJK markdown, got ${estimateTokens(finalMd)}`,
+    );
+
+    // Dual constraints (both maxChars and maxTokens) must both be respected
+    const dual = trimSessionToBudget(session, { maxChars: 900, maxTokens: 400 });
+    assert.equal(dual.trimmed, true);
+    const dualMd = exportToMarkdown(dual.session);
+    assert.ok(dualMd.length <= 900, `Expected <= 900 chars, got ${dualMd.length}`);
+    assert.ok(estimateTokens(dualMd) <= 400, `Expected <= 400 tokens, got ${estimateTokens(dualMd)}`);
+  });
+
+  it("redacts secrets before 140-char target clipping, numeric secret keys, sensitive array containers, and env KEY=VALUE arrays", () => {
+    const dynamicSk = ["sk", "proj", "ABCDEFGH1234567890IJKLMNOP"].join("-");
+    const prefix = `echo ${"a".repeat(88)} && curl -H "Authorization: Bearer `;
+    const numericKey = 987654321012345;
+    const shortHdrTok = ["ab12", "cd34"].join("");
+    const shortEnvSecret = ["short", "1234"].join("_");
+    const opaqueEnvSecret = ["opaque", "99"].join("_");
+    const suffixedKey = ["key2", "opaque", "value", "12345"].join("_");
+    const pemVal = ["pem", "opaque", "material", "98765"].join("_");
+
+    const session = sanitizeSession(
+      {
+        agent: "claude-code",
+        native_id: "structured-secrets-edge-2",
+        events: [
+          { type: "user", text: "Run deployment tooling" },
+          {
+            type: "tool_call",
+            call_id: "tc_clip",
+            name: "Bash",
+            args: {
+              command: `${prefix}${dynamicSk}"`,
+            },
+          },
+          {
+            type: "tool_call",
+            call_id: "tc_edge_containers",
+            name: "mcp__http",
+            args: {
+              max_tokens: 4096,
+              env: {
+                API_KEY: numericKey,
+                OPENAI_API_KEY_2: suffixedKey,
+                PRIVATE_KEY_PEM: pemVal,
+              },
+              headers: [{ name: "token", value: shortHdrTok }],
+              env_list: undefined,
+            },
+          },
+          {
+            type: "tool_call",
+            call_id: "tc_env_array",
+            name: "Bash",
+            args: {
+              command: "run-worker",
+              env: [
+                `API_KEY=${shortEnvSecret}`,
+                `SECRET=${opaqueEnvSecret}`,
+                "NODE_ENV=production",
+              ],
+            },
+          },
+          { type: "assistant", text: "Done." },
+        ],
+      },
+      { device: "mbp", project_id: "github.com/alice/app" },
+    )!;
+
+    const serialized = serializeCanonicalJsonl(session);
+    // 1. Target must NOT leak partial prefix of secret crossing char 140
+    const clipTc = session.events.find(
+      (e) => e.type === "tool_call" && e.call_id === "tc_clip",
+    );
+    assert.ok(clipTc && clipTc.type === "tool_call" && clipTc.target);
+    assert.equal(clipTc.target.includes("sk-pr"), false, `Leaked partial key in target: ${clipTc.target}`);
+    assert.ok(clipTc.target.includes("[REDACTED"));
+
+    // 2. Numeric secret, suffixed keys, header array token, and env KEY=VALUE array secrets must be scrubbed
+    for (const secret of [
+      dynamicSk,
+      String(numericKey),
+      shortHdrTok,
+      shortEnvSecret,
+      opaqueEnvSecret,
+      suffixedKey,
+      pemVal,
+    ]) {
+      assert.equal(
+        serialized.includes(secret),
+        false,
+        `Secret leaked into serialized JSONL: ${secret}`,
+      );
+    }
+
+    // 3. Zero high-severity scanSecrets hits on serialized JSONL
+    for (const line of serialized.trim().split("\n")) {
+      const hits = scanSecrets(line).filter((h) => h.severity === "high");
+      assert.deepEqual(hits, [], `Unexpected audit hit: ${JSON.stringify(hits)}`);
+    }
+
+    // 4. Harmless values remain untouched
+    const envArrTc = session.events.find(
+      (e) => e.type === "tool_call" && e.call_id === "tc_env_array",
+    );
+    assert.ok(envArrTc && envArrTc.type === "tool_call");
+    assert.deepEqual(envArrTc.args?.env, [
+      "API_KEY=[REDACTED]",
+      "SECRET=[REDACTED]",
+      "NODE_ENV=production",
+    ]);
+    const edgeTc = session.events.find(
+      (e) => e.type === "tool_call" && e.call_id === "tc_edge_containers",
+    );
+    assert.ok(edgeTc && edgeTc.type === "tool_call");
+    assert.equal(edgeTc.args?.max_tokens, 4096);
   });
 });

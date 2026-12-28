@@ -4,11 +4,16 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-  NativeSessionRef,
-  RawExtractedSession,
-  SessionAdapter,
+import {
+  estimateTokens,
+  parseCanonicalJsonl,
+  serializeCanonicalJsonl,
+  type NativeSessionRef,
+  type RawExtractedSession,
+  type SessionAdapter,
 } from "@xzctx/contract";
+import { ClaudeCodeAdapter } from "@xzctx/adapters";
+import { readGitBlobStreaming } from "./git-utils.js";
 import {
   VaultLockError,
   auditVault,
@@ -18,7 +23,9 @@ import {
   deleteSession,
   findSessions,
   getAnnotationsPath,
+  getLocalRedactionPath,
   getManifestPath,
+  getVaultConfigPath,
   getVaultLockPath,
   initVault,
   listVaultTags,
@@ -26,10 +33,15 @@ import {
   loadProjectRoots,
   loadStars,
   loadTombstones,
+  loadWatermarks,
   parseSinceToIso,
+  readManifest,
   rebuildManifest,
   resolveSessionById,
   restoreSession,
+  saveLocalRedactionConfig,
+  saveTombstones,
+  saveWatermarks,
   starSession,
   syncVault,
   unstarSession,
@@ -1582,6 +1594,1781 @@ describe("@xzctx/vault end-to-end collect, search, and 2-device Git sync", () =>
     });
     assert.equal(handoffJsonl.selected_turns.length, 2);
     assert.ok(handoffJsonl.content.includes(`"title":"Auth Refactor Handoff"`));
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // =========================================================================
+  // Regression tests for all 12 audit/sync/collector/tombstone/handoff issues
+  // =========================================================================
+
+  it("Issue 1: auto-merges >1 MiB conflicting session JSONL and annotations.jsonl without deletion, and aborts merge on Git read failure", async () => {
+    const tmp = makeTempDir("xzctx-large-conflict-");
+    const bareRemote = path.join(tmp, "remote.git");
+    const vaultA = path.join(tmp, "vault-a");
+    const vaultB = path.join(tmp, "vault-b");
+    execFileSync("git", ["init", "--bare", "-b", "main", bareRemote]);
+
+    initVault({ vaultDir: vaultA, device: "mac-a", remote: bareRemote });
+    configureGitUser(vaultA);
+
+    // Build a >1.2 MiB session using ~150 assistant events of 9KB each
+    const baseEvents: RawExtractedSession["events"] = [];
+    for (let i = 0; i < 150; i++) {
+      baseEvents.push({
+        type: "user",
+        ts: `2026-12-23T10:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+        native_event_id: `base-u-${i}`,
+        text: `Prompt ${i}: ${"a".repeat(200)}`,
+      });
+      baseEvents.push({
+        type: "assistant",
+        ts: `2026-12-23T10:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.500Z`,
+        native_event_id: `base-a-${i}`,
+        text: `Payload ${i}: ${"x".repeat(8500)}`,
+      });
+    }
+
+    await collectSessions({
+      vaultDir: vaultA,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "big-sess-1", source_path: "/mock/big.jsonl", mtime_ms: 1000, size_bytes: 1_500_000 },
+            raw: {
+              agent: "claude-code",
+              native_id: "big-sess-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:05:00Z",
+              title: "Large session conflict",
+              events: baseEvents,
+            },
+          },
+        ]),
+      ],
+    });
+
+    const bigEntryA = resolveSessionById(vaultA, "big-sess-1");
+    assert.ok(
+      fs.statSync(bigEntryA.abs_path).size > 1_100_000,
+      "Fixture session must exceed Node default 1 MiB execFileSync maxBuffer",
+    );
+
+    // Also create a >1.1 MiB annotations.jsonl conflict by adding bulky notes on many synthetic IDs
+    const bigNoteBase = "B".repeat(20_000);
+    const annLinesBase: string[] = [];
+    for (let i = 0; i < 60; i++) {
+      annLinesBase.push(
+        JSON.stringify({
+          id: `ses_pad${String(i).padStart(8, "0")}`,
+          note: `${bigNoteBase}-${i}`,
+          updated_at: "2026-12-23T10:00:00.000Z",
+          note_updated_at: "2026-12-23T10:00:00.000Z",
+        }),
+      );
+    }
+    fs.writeFileSync(getAnnotationsPath(vaultA), `${annLinesBase.join("\n")}\n`, "utf8");
+    assert.ok(fs.statSync(getAnnotationsPath(vaultA)).size > 1_100_000);
+
+    syncVault({ vaultDir: vaultA });
+
+    // Clone to Device B
+    execFileSync("git", ["clone", bareRemote, vaultB], { stdio: "ignore" });
+    initVault({ vaultDir: vaultB, device: "mac-b" });
+    configureGitUser(vaultB);
+    rebuildManifest(vaultB);
+
+    // Device A appends event A + edits annotations.jsonl & pushes
+    await collectSessions({
+      vaultDir: vaultA,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "big-sess-1", source_path: "/mock/big.jsonl", mtime_ms: 2000, size_bytes: 1_510_000 },
+            raw: {
+              agent: "claude-code",
+              native_id: "big-sess-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:10:00Z",
+              title: "Large session conflict",
+              events: [
+                ...baseEvents,
+                { type: "assistant", ts: "2026-12-23T10:10:00Z", native_event_id: "dev-a-end", text: "Tail event from Device A" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+    updateSessionAnnotation(vaultA, bigEntryA.entry.id, { title: "Title From Device A" });
+    syncVault({ vaultDir: vaultA });
+
+    // Device B concurrently appends event B + adds note on annotations.jsonl (both >1 MiB!)
+    await collectSessions({
+      vaultDir: vaultB,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "big-sess-1", source_path: "/mock/big.jsonl", mtime_ms: 3000, size_bytes: 1_510_000 },
+            raw: {
+              agent: "claude-code",
+              native_id: "big-sess-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:11:00Z",
+              title: "Large session conflict",
+              events: [
+                ...baseEvents,
+                { type: "assistant", ts: "2026-12-23T10:11:00Z", native_event_id: "dev-b-end", text: "Tail event from Device B" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+    updateSessionAnnotation(vaultB, bigEntryA.entry.id, { note: "Note From Device B" });
+
+    const syncB = syncVault({ vaultDir: vaultB });
+    assert.ok(syncB.conflicts_auto_merged.some((p) => p.endsWith(".jsonl") && p.startsWith("sessions/")));
+    assert.ok(syncB.conflicts_auto_merged.includes("annotations.jsonl"));
+    assert.equal(syncB.pushed, true);
+    assert.equal(syncB.manifest_sessions, 1, "Large session must NEVER disappear on >1 MiB conflict");
+
+    const mergedB = resolveSessionById(vaultB, "big-sess-1");
+    assert.ok(fs.existsSync(mergedB.abs_path));
+    const texts = mergedB.session.events
+      .filter((e) => e.type === "assistant")
+      .map((e) => (e.type === "assistant" ? e.text : ""));
+    assert.ok(texts.includes("Tail event from Device A"));
+    assert.ok(texts.includes("Tail event from Device B"));
+
+    const mergedAnn = loadAnnotations(vaultB).find((a) => a.id === bigEntryA.entry.id);
+    assert.equal(mergedAnn?.title, "Title From Device A");
+    assert.equal(mergedAnn?.note, "Note From Device B");
+
+    // Verify read failure during conflict resolution aborts merge cleanly instead of deleting session
+    const vaultC = path.join(tmp, "vault-c");
+    execFileSync("git", ["clone", bareRemote, vaultC], { stdio: "ignore" });
+    initVault({ vaultDir: vaultC, device: "mac-c" });
+    configureGitUser(vaultC);
+    rebuildManifest(vaultC);
+
+    // Create a conflict between vaultA and vaultC
+    const cPath = resolveSessionById(vaultC, "big-sess-1").abs_path;
+    const aPath = resolveSessionById(vaultA, "big-sess-1").abs_path;
+    fs.appendFileSync(aPath, `${JSON.stringify({ eid: "e_corrupt_a", seq: 999, type: "assistant", text: "Side A" })}\n`);
+    syncVault({ vaultDir: vaultA });
+    fs.appendFileSync(cPath, `${JSON.stringify({ eid: "e_corrupt_c", seq: 999, type: "assistant", text: "Side C" })}\n`);
+    // Commit locally on vaultC, fetch origin/main, then corrupt one loose blob to simulate a git object read failure
+    syncVault({ vaultDir: vaultC, noPush: true });
+    // Create a clean conflict test with a non-JSONL tracked file? Instead directly corrupt stage blob of a newly created loose object:
+    const cRel = path.relative(vaultC, cPath).split(path.sep).join("/");
+    // Point vaultC back 1 commit and re-create a tiny fresh conflict so we know its exact loose blob SHA
+    const vaultErr = path.join(tmp, "vault-err");
+    const bareErr = path.join(tmp, "remote-err.git");
+    execFileSync("git", ["init", "--bare", "-b", "main", bareErr]);
+    initVault({ vaultDir: vaultErr, device: "mac-err", remote: bareErr });
+    configureGitUser(vaultErr);
+    await collectSessions({
+      vaultDir: vaultErr,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "codex", native_id: "err-s1", source_path: "/mock/err.jsonl", mtime_ms: 1000, size_bytes: 200 },
+            raw: {
+              agent: "codex",
+              native_id: "err-s1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:01:00Z",
+              title: "Read error test",
+              events: [
+                { type: "user", ts: "2026-12-23T10:00:01Z", native_event_id: "u1", text: "Hello" },
+                { type: "assistant", ts: "2026-12-23T10:00:02Z", native_event_id: "a1", text: "World" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+    syncVault({ vaultDir: vaultErr });
+    const vaultErr2 = path.join(tmp, "vault-err-2");
+    execFileSync("git", ["clone", bareErr, vaultErr2], { stdio: "ignore" });
+    initVault({ vaultDir: vaultErr2, device: "mac-err-2" });
+    configureGitUser(vaultErr2);
+    rebuildManifest(vaultErr2);
+    const errPath1 = resolveSessionById(vaultErr, "err-s1").abs_path;
+    const errPath2 = resolveSessionById(vaultErr2, "err-s1").abs_path;
+    const errRel = path.relative(vaultErr2, errPath2).split(path.sep).join("/");
+    fs.appendFileSync(errPath1, `${JSON.stringify({ eid: "e_err_1", seq: 3, type: "assistant", text: "From err1" })}\n`);
+    syncVault({ vaultDir: vaultErr });
+    fs.appendFileSync(errPath2, `${JSON.stringify({ eid: "e_err_2", seq: 3, type: "assistant", text: "From err2" })}\n`);
+    execFileSync("git", ["add", "--", errRel], { cwd: vaultErr2 });
+    execFileSync("git", ["commit", "-m", "local edit"], { cwd: vaultErr2 });
+    // Corrupt the local loose blob object on disk -> readGitBlobStreaming AND syncVault MUST throw (never delete session!)
+    const localBlobSha = execFileSync("git", ["rev-parse", `HEAD:${errRel}`], { cwd: vaultErr2, encoding: "utf8" }).trim();
+    const looseObjPath = path.join(vaultErr2, ".git", "objects", localBlobSha.slice(0, 2), localBlobSha.slice(2));
+    assert.equal(fs.existsSync(looseObjPath), true, "Expected loose object for newly committed test blob");
+    fs.chmodSync(looseObjPath, 0o644);
+    fs.writeFileSync(looseObjPath, "corrupted-git-blob");
+    assert.throws(
+      () => readGitBlobStreaming(vaultErr2, localBlobSha),
+      /Failed to read Git object/,
+    );
+    assert.throws(
+      () => syncVault({ vaultDir: vaultErr2 }),
+      /Git merge with origin\/main failed/,
+    );
+    assert.equal(fs.existsSync(path.join(vaultErr2, ".git", "MERGE_HEAD")), false, "Merge must not remain wedged");
+    assert.equal(fs.existsSync(errPath2), true, "Session file must NOT be deleted on Git read failure");
+    void cRel;
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issue 4 (E2E): redacts structured tool_call args.env.API_KEY during collect so vaulted JSONL passes auditVault cleanly", async () => {
+    const tmp = makeTempDir("xzctx-structured-args-e2e-");
+    const vaultDir = path.join(tmp, "vault");
+    initVault({ vaultDir, device: "mac-a", initGit: false });
+
+    const opaqueApiKey = ["opaque", "env", "secret", "value", "1234567890"].join("_");
+    await collectSessions({
+      vaultDir,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "struct-e2e-1", source_path: "/mock/struct.jsonl", mtime_ms: 1000, size_bytes: 500 },
+            raw: {
+              agent: "claude-code",
+              native_id: "struct-e2e-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:01:00Z",
+              title: "Structured Env Secret Test",
+              events: [
+                { type: "user", ts: "2026-12-23T10:00:01Z", text: "Run migration with API_KEY" },
+                {
+                  type: "tool_call",
+                  ts: "2026-12-23T10:00:02Z",
+                  call_id: "c1",
+                  name: "run_command",
+                  args: {
+                    command: "npm run migrate",
+                    env: { API_KEY: opaqueApiKey },
+                  },
+                },
+                { type: "assistant", ts: "2026-12-23T10:00:05Z", text: "Migration succeeded." },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+
+    const sessPath = resolveSessionById(vaultDir, "struct-e2e-1").abs_path;
+    const rawJsonl = fs.readFileSync(sessPath, "utf8");
+    assert.equal(rawJsonl.includes(opaqueApiKey), false);
+    assert.ok(rawJsonl.includes(`"API_KEY":"[REDACTED]"`));
+    assert.equal(auditVault({ vaultDir }).clean, true);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issue 2: audits staged Chinese filenames and auto-merges Chinese filename conflicts under default Git core.quotepath=true", async () => {
+    const tmp = makeTempDir("xzctx-cjk-git-");
+    const bareRemote = path.join(tmp, "remote.git");
+    const vaultA = path.join(tmp, "vault-a");
+    const vaultB = path.join(tmp, "vault-b");
+    execFileSync("git", ["init", "--bare", "-b", "main", bareRemote]);
+    initVault({ vaultDir: vaultA, device: "mac-a", remote: bareRemote });
+    configureGitUser(vaultA);
+    // Explicitly enforce Git's default path quoting behavior
+    execFileSync("git", ["config", "core.quotepath", "true"], { cwd: vaultA });
+
+    await collectSessions({
+      vaultDir: vaultA,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "cjk-1", source_path: "/mock/cjk.jsonl", mtime_ms: 1000, size_bytes: 400 },
+            raw: {
+              agent: "claude-code",
+              native_id: "cjk-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:01:00Z",
+              title: "中文安全审计与同步测试",
+              events: [
+                { type: "user", ts: "2026-12-23T10:00:01Z", native_event_id: "u1", text: "请检查密钥脱敏逻辑" },
+                { type: "assistant", ts: "2026-12-23T10:00:05Z", native_event_id: "a1", text: "已完成初始排查。" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+
+    const entryA = resolveSessionById(vaultA, "cjk-1");
+    assert.ok(entryA.entry.rel_path.includes("中文安全审计与同步测试"));
+
+    // Inject a synthetic secret into the Chinese-named session file and stage it
+    const fakeSecret = ["ghp", "99887766554433221100aabbcc"].join("_");
+    const cleanTextBefore = fs.readFileSync(entryA.abs_path, "utf8");
+    fs.writeFileSync(
+      entryA.abs_path,
+      cleanTextBefore.replace("已完成初始排查。", `泄漏测试 ${fakeSecret}`),
+      "utf8",
+    );
+    execFileSync("git", ["add", "--", entryA.entry.rel_path], { cwd: vaultA });
+
+    // Staged audit MUST scan the Chinese-named file and catch the secret
+    const stagedAudit = auditVault({ vaultDir: vaultA, stagedOnly: true });
+    assert.equal(stagedAudit.files_scanned, 1);
+    assert.equal(stagedAudit.clean, false);
+    assert.ok(stagedAudit.high_count >= 1);
+
+    // Sync MUST block pushing the Chinese-named leaked file
+    assert.throws(() => syncVault({ vaultDir: vaultA }), /Pre-push secret audit blocked push/);
+
+    // Restore clean content and sync cleanly
+    fs.writeFileSync(entryA.abs_path, cleanTextBefore, "utf8");
+    assert.equal(syncVault({ vaultDir: vaultA }).pushed, true);
+
+    // Clone to Device B with core.quotepath=true and create a concurrent conflict on the Chinese filename
+    execFileSync("git", ["clone", bareRemote, vaultB], { stdio: "ignore" });
+    initVault({ vaultDir: vaultB, device: "mac-b" });
+    configureGitUser(vaultB);
+    execFileSync("git", ["config", "core.quotepath", "true"], { cwd: vaultB });
+    rebuildManifest(vaultB);
+
+    await collectSessions({
+      vaultDir: vaultA,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "cjk-1", source_path: "/mock/cjk.jsonl", mtime_ms: 2000, size_bytes: 500 },
+            raw: {
+              agent: "claude-code",
+              native_id: "cjk-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:02:00Z",
+              title: "中文安全审计与同步测试",
+              events: [
+                { type: "user", ts: "2026-12-23T10:00:01Z", native_event_id: "u1", text: "请检查密钥脱敏逻辑" },
+                { type: "assistant", ts: "2026-12-23T10:00:05Z", native_event_id: "a1", text: "已完成初始排查。" },
+                { type: "assistant", ts: "2026-12-23T10:02:00Z", native_event_id: "a2", text: "设备A续写内容" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+    syncVault({ vaultDir: vaultA });
+
+    await collectSessions({
+      vaultDir: vaultB,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "cjk-1", source_path: "/mock/cjk.jsonl", mtime_ms: 3000, size_bytes: 500 },
+            raw: {
+              agent: "claude-code",
+              native_id: "cjk-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:03:00Z",
+              title: "中文安全审计与同步测试",
+              events: [
+                { type: "user", ts: "2026-12-23T10:00:01Z", native_event_id: "u1", text: "请检查密钥脱敏逻辑" },
+                { type: "assistant", ts: "2026-12-23T10:00:05Z", native_event_id: "a1", text: "已完成初始排查。" },
+                { type: "assistant", ts: "2026-12-23T10:03:00Z", native_event_id: "b2", text: "设备B续写内容" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+
+    const syncB = syncVault({ vaultDir: vaultB });
+    assert.equal(syncB.pushed, true);
+    assert.ok(syncB.conflicts_auto_merged.some((p) => p.includes("中文安全审计与同步测试")));
+    const mergedTexts = resolveSessionById(vaultB, "cjk-1").session.events
+      .filter((e) => e.type === "assistant")
+      .map((e) => (e.type === "assistant" ? e.text : ""));
+    assert.ok(mergedTexts.includes("设备A续写内容"));
+    assert.ok(mergedTexts.includes("设备B续写内容"));
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issue 3: audits before commit so failed sync leaves no poisoned commit, and pre-push scans all pending commits including main^", async () => {
+    const tmp = makeTempDir("xzctx-history-audit-");
+    const bareRemote = path.join(tmp, "remote.git");
+    const vaultDir = path.join(tmp, "vault");
+    execFileSync("git", ["init", "--bare", "-b", "main", bareRemote]);
+    initVault({ vaultDir, device: "mac-a", remote: bareRemote });
+    configureGitUser(vaultDir);
+
+    await collectSessions({
+      vaultDir,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "codex", native_id: "hist-1", source_path: "/mock/hist.jsonl", mtime_ms: 1000, size_bytes: 300 },
+            raw: {
+              agent: "codex",
+              native_id: "hist-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:01:00Z",
+              title: "History Secret Guard",
+              events: [
+                { type: "user", ts: "2026-12-23T10:00:01Z", text: "Check history guard" },
+                { type: "assistant", ts: "2026-12-23T10:00:02Z", text: "Initial safe reply" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+    assert.equal(syncVault({ vaultDir }).pushed, true);
+    const headBefore = execFileSync("git", ["rev-parse", "HEAD"], { cwd: vaultDir, encoding: "utf8" }).trim();
+
+    // Part A: Inject secret on disk -> sync MUST fail BEFORE committing (HEAD unchanged!)
+    const sessPath = resolveSessionById(vaultDir, "hist-1").abs_path;
+    const cleanSnapshot = fs.readFileSync(sessPath, "utf8");
+    const fakeSecretA = ["sk", "proj", "AAAABBBBCCCCDDDDEEEE1111"].join("-");
+    fs.writeFileSync(sessPath, cleanSnapshot.replace("Initial safe reply", `Key ${fakeSecretA}`), "utf8");
+
+    assert.throws(() => syncVault({ vaultDir }), /Pre-push secret audit blocked push/);
+    const headAfterBlocked = execFileSync("git", ["rev-parse", "HEAD"], { cwd: vaultDir, encoding: "utf8" }).trim();
+    assert.equal(headAfterBlocked, headBefore, "Blocked sync must NOT create a poisoned local commit");
+
+    // Fix working tree -> next sync succeeds and remote history has ZERO trace of fakeSecretA
+    fs.writeFileSync(sessPath, cleanSnapshot.replace("Initial safe reply", "Fixed sanitized reply"), "utf8");
+    assert.equal(syncVault({ vaultDir }).pushed, true);
+    const allRemoteCommits = execFileSync("git", ["log", "--all", "-p"], { cwd: bareRemote, encoding: "utf8" });
+    assert.equal(allRemoteCommits.includes(fakeSecretA), false);
+
+    // Part B: Even if a secret was manually committed earlier (main^), fixing it in HEAD (main) MUST STILL block push!
+    const fakeSecretB = ["sk", "proj", "FFFFGGGGHHHHIIIIJJJJ2222"].join("-");
+    fs.writeFileSync(sessPath, cleanSnapshot.replace("Initial safe reply", `HistLeak ${fakeSecretB}`), "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: vaultDir });
+    execFileSync("git", ["commit", "-m", "poisoned historical commit"], { cwd: vaultDir });
+
+    fs.writeFileSync(sessPath, cleanSnapshot.replace("Initial safe reply", "Clean HEAD commit"), "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: vaultDir });
+    execFileSync("git", ["commit", "-m", "clean followup commit"], { cwd: vaultDir });
+
+    assert.equal(auditVault({ vaultDir }).clean, true, "Working tree at HEAD is clean");
+    assert.throws(
+      () => syncVault({ vaultDir }),
+      /Pre-push secret audit blocked push.*across pending commits/,
+    );
+    const remoteLogAfter = execFileSync("git", ["log", "--all", "-p"], { cwd: bareRemote, encoding: "utf8" });
+    assert.equal(remoteLogAfter.includes(fakeSecretB), false, "Remote must NOT receive leaked main^ commit");
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issue 5: keeps custom redact_literals in local-only .local/redaction.json (never synced) and blocks tracked vault.json redact_literals", async () => {
+    const tmp = makeTempDir("xzctx-local-redact-");
+    const bareRemote = path.join(tmp, "remote.git");
+    const vaultDir = path.join(tmp, "vault");
+    execFileSync("git", ["init", "--bare", "-b", "main", bareRemote]);
+    initVault({ vaultDir, device: "mac-a", remote: bareRemote });
+    configureGitUser(vaultDir);
+
+    // Newly initialized vault.json must not include redact_literals; .local/redaction.json must exist
+    const rawVaultJson = JSON.parse(fs.readFileSync(getVaultConfigPath(vaultDir), "utf8")) as Record<string, unknown>;
+    assert.equal("redact_literals" in rawVaultJson, false);
+    assert.equal(fs.existsSync(getLocalRedactionPath(vaultDir)), true);
+
+    const internalHost = ["secret-gateway", "corp-internal", "example"].join(".");
+    const internalWord = ["org-private-token", "77665544"].join("-");
+    saveLocalRedactionConfig(vaultDir, {
+      redact_patterns: [],
+      redact_literals: [internalHost, internalWord],
+    });
+
+    await collectSessions({
+      vaultDir,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "loc-red-1", source_path: "/mock/loc.jsonl", mtime_ms: 1000, size_bytes: 400 },
+            raw: {
+              agent: "claude-code",
+              native_id: "loc-red-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:01:00Z",
+              title: "Local Redaction Test",
+              events: [
+                { type: "user", ts: "2026-12-23T10:00:01Z", text: `Connect to ${internalHost}` },
+                { type: "assistant", ts: "2026-12-23T10:00:02Z", text: `Used ${internalWord} successfully.` },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+
+    const sessContent = fs.readFileSync(resolveSessionById(vaultDir, "loc-red-1").abs_path, "utf8");
+    assert.equal(sessContent.includes(internalHost), false);
+    assert.equal(sessContent.includes(internalWord), false);
+    assert.ok(sessContent.includes("[REDACTED_CUSTOM]"));
+    assert.equal(auditVault({ vaultDir }).clean, true);
+
+    // Sync pushes cleanly and NEVER syncs .local/redaction.json or the custom literals
+    assert.equal(syncVault({ vaultDir }).pushed, true);
+    const remoteFiles = execFileSync("git", ["ls-tree", "-r", "--name-only", "main"], {
+      cwd: bareRemote,
+      encoding: "utf8",
+    });
+    assert.equal(remoteFiles.includes("redaction.json"), false);
+    const remoteDump = execFileSync("git", ["log", "--all", "-p"], { cwd: bareRemote, encoding: "utf8" });
+    assert.equal(remoteDump.includes(internalHost), false);
+    assert.equal(remoteDump.includes(internalWord), false);
+
+    // Legacy: if a user puts redact_literals into tracked vault.json, audit MUST flag it (without leaking plaintext) and sync MUST block!
+    const badVaultCfg = { ...rawVaultJson, redact_literals: [internalHost] };
+    fs.writeFileSync(getVaultConfigPath(vaultDir), `${JSON.stringify(badVaultCfg, null, 2)}\n`, "utf8");
+    const badAudit = auditVault({ vaultDir });
+    assert.equal(badAudit.clean, false);
+    assert.ok(badAudit.high_count >= 1);
+    const vaultJsonFinding = badAudit.findings.find(
+      (f) => f.rel_path === "vault.json" && f.rule === "tracked_vault_redact_literals",
+    );
+    assert.ok(vaultJsonFinding, "auditVault must report tracked_vault_redact_literals on vault.json");
+    assert.equal(vaultJsonFinding!.sample.includes(internalHost), false, "Audit sample must not expose literal plaintext");
+    assert.throws(() => syncVault({ vaultDir }), /Pre-push secret audit blocked push/);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issue 6: preserves merged cross-device events when local device re-collects, while still allowing local re-redaction", async () => {
+    const tmp = makeTempDir("xzctx-crossdev-preserve-");
+    const bareRemote = path.join(tmp, "remote.git");
+    const vaultA = path.join(tmp, "vault-a");
+    const vaultB = path.join(tmp, "vault-b");
+    execFileSync("git", ["init", "--bare", "-b", "main", bareRemote]);
+    initVault({ vaultDir: vaultA, device: "mac-a", remote: bareRemote });
+    configureGitUser(vaultA);
+
+    const firstEvent: RawExtractedSession["events"][number] = {
+      type: "user",
+      ts: "2026-12-23T10:00:01Z",
+      text: "Shared initial prompt",
+    };
+
+    // Device A collects [first] and pushes
+    await collectSessions({
+      vaultDir: vaultA,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "xdev-1", source_path: "/mock/xdev.jsonl", mtime_ms: 1000, size_bytes: 200 },
+            raw: {
+              agent: "claude-code",
+              native_id: "xdev-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:00:05Z",
+              title: "Cross Device Session",
+              events: [firstEvent],
+            },
+          },
+        ]),
+      ],
+    });
+    syncVault({ vaultDir: vaultA });
+
+    // Clone to Device B
+    execFileSync("git", ["clone", bareRemote, vaultB], { stdio: "ignore" });
+    initVault({ vaultDir: vaultB, device: "mac-b" });
+    configureGitUser(vaultB);
+    rebuildManifest(vaultB);
+
+    const customSecretWord = ["corp-merge-secret", "55667788"].join("-");
+
+    // Device A continues with [first, A] (note: NO native_event_id!) and pushes
+    await collectSessions({
+      vaultDir: vaultA,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "xdev-1", source_path: "/mock/xdev.jsonl", mtime_ms: 2000, size_bytes: 350 },
+            raw: {
+              agent: "claude-code",
+              native_id: "xdev-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:02:00Z",
+              title: "Cross Device Session",
+              events: [
+                firstEvent,
+                { type: "assistant", ts: "2026-12-23T10:02:00Z", text: `Event from A mentioning ${customSecretWord}` },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+    syncVault({ vaultDir: vaultA });
+
+    // Device B locally collects [first, B] then syncs -> merged [first, B, A]
+    await collectSessions({
+      vaultDir: vaultB,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "xdev-1", source_path: "/mock/xdev.jsonl", mtime_ms: 2500, size_bytes: 350 },
+            raw: {
+              agent: "claude-code",
+              native_id: "xdev-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:01:00Z",
+              title: "Cross Device Session",
+              events: [
+                firstEvent,
+                { type: "assistant", ts: "2026-12-23T10:01:00Z", text: `Event from B mentioning ${customSecretWord}` },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+    syncVault({ vaultDir: vaultB });
+
+    // Device B continues locally with [first, B, new] and re-collects
+    await collectSessions({
+      vaultDir: vaultB,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "xdev-1", source_path: "/mock/xdev.jsonl", mtime_ms: 3500, size_bytes: 500 },
+            raw: {
+              agent: "claude-code",
+              native_id: "xdev-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:03:00Z",
+              title: "Cross Device Session",
+              events: [
+                firstEvent,
+                { type: "assistant", ts: "2026-12-23T10:01:00Z", text: `Event from B mentioning ${customSecretWord}` },
+                { type: "assistant", ts: "2026-12-23T10:03:00Z", text: "New local event on B" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+
+    const afterLocalRecollect = resolveSessionById(vaultB, "xdev-1").session;
+    const textsAfterRecollect = afterLocalRecollect.events.map((e) =>
+      "text" in e ? e.text : "",
+    );
+    assert.deepEqual(textsAfterRecollect, [
+      "Shared initial prompt",
+      `Event from B mentioning ${customSecretWord}`,
+      `Event from A mentioning ${customSecretWord}`,
+      "New local event on B",
+    ]);
+
+    // Now add customSecretWord to .local/redaction.json and run collect --force:
+    // Both local B (whose no-ID eid shifts!) and foreign A must be redacted cleanly with ZERO duplicates!
+    saveLocalRedactionConfig(vaultB, {
+      redact_patterns: [],
+      redact_literals: [customSecretWord],
+    });
+    await collectSessions({
+      vaultDir: vaultB,
+      force: true,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "xdev-1", source_path: "/mock/xdev.jsonl", mtime_ms: 3500, size_bytes: 500 },
+            raw: {
+              agent: "claude-code",
+              native_id: "xdev-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:03:00Z",
+              title: "Cross Device Session",
+              events: [
+                firstEvent,
+                { type: "assistant", ts: "2026-12-23T10:01:00Z", text: `Event from B mentioning ${customSecretWord}` },
+                { type: "assistant", ts: "2026-12-23T10:03:00Z", text: "New local event on B" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+
+    const afterForceRedact = resolveSessionById(vaultB, "xdev-1").session;
+    const redactedTexts = afterForceRedact.events.map((e) =>
+      "text" in e ? e.text : "",
+    );
+    assert.deepEqual(redactedTexts, [
+      "Shared initial prompt",
+      "Event from B mentioning [REDACTED_CUSTOM]",
+      "Event from A mentioning [REDACTED_CUSTOM]",
+      "New local event on B",
+    ]);
+    assert.equal(auditVault({ vaultDir: vaultB }).clean, true);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issue 7: preserves last valid session snapshot and does not advance watermark when upstream format drifts", async () => {
+    const tmp = makeTempDir("xzctx-drift-preserve-");
+    const vaultDir = path.join(tmp, "vault");
+    const claudeRoot = path.join(tmp, "claude-projects", "proj-a");
+    fs.mkdirSync(claudeRoot, { recursive: true });
+    initVault({ vaultDir, device: "mac-a", initGit: false });
+
+    const nativeFile = path.join(claudeRoot, "11111111-2222-3333-4444-555555555555.jsonl");
+    const validLines = [
+      JSON.stringify({
+        type: "user",
+        uuid: "u1",
+        timestamp: "2026-12-23T10:00:01.000Z",
+        cwd: tmp,
+        message: { role: "user", content: "Original valid question" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "a1",
+        timestamp: "2026-12-23T10:00:05.000Z",
+        message: { role: "assistant", model: "claude-sonnet-4", content: [{ type: "text", text: "Original valid answer" }] },
+      }),
+    ].join("\n") + "\n";
+    fs.writeFileSync(nativeFile, validLines, "utf8");
+
+    const adapter = new ClaudeCodeAdapter();
+    // Point adapter roots to our isolated temp directory via device.json
+    const devPath = path.join(vaultDir, ".local", "device.json");
+    const devCfg = JSON.parse(fs.readFileSync(devPath, "utf8")) as Record<string, unknown>;
+    devCfg.agent_roots = { "claude-code": [path.join(tmp, "claude-projects")] };
+    fs.writeFileSync(devPath, `${JSON.stringify(devCfg, null, 2)}\n`, "utf8");
+
+    const rep1 = await collectSessions({ vaultDir, adapters: [adapter] });
+    assert.equal(rep1.totals.collected, 1);
+    const snap1 = resolveSessionById(vaultDir, "11111111-2222-3333-4444-555555555555");
+    const wmBeforeDrift = loadWatermarks(vaultDir)[nativeFile];
+    assert.ok(wmBeforeDrift && !wmBeforeDrift.skipped_empty);
+
+    // Simulate upstream protocol drift: rewrite file with >2KB of unrecognized v2 schema records
+    const driftedLines = Array.from({ length: 30 }, (_, i) =>
+      JSON.stringify({
+        type: "v2_envelope_turn",
+        id: `t-${i}`,
+        payload: "x".repeat(120),
+      }),
+    ).join("\n") + "\n";
+    fs.writeFileSync(nativeFile, driftedLines, "utf8");
+    const futureTime = new Date(Date.now() + 5000);
+    fs.utimesSync(nativeFile, futureTime, futureTime);
+
+    const rep2 = await collectSessions({ vaultDir, adapters: [adapter] });
+    assert.ok(rep2.alerts.some((a) => a.code === "EMPTY_ON_NON_TRIVIAL_FILE"));
+    assert.ok(rep2.alerts.some((a) => a.code === "UNKNOWN_SCHEMA_TYPE"));
+    // Existing valid vaulted session MUST survive intact!
+    assert.equal(fs.existsSync(snap1.abs_path), true, "Last valid snapshot must NOT be deleted on schema drift");
+    const afterDrift = resolveSessionById(vaultDir, "11111111-2222-3333-4444-555555555555");
+    assert.equal(afterDrift.session.events.length, 2);
+    // Watermark must NOT have advanced to skipped_empty!
+    const wmAfterDrift = loadWatermarks(vaultDir)[nativeFile];
+    assert.equal(wmAfterDrift?.skipped_empty, undefined);
+    assert.equal(wmAfterDrift?.mtime_ms, wmBeforeDrift.mtime_ms);
+
+    // Subsequent normal collect MUST NOT silently skip the drifted file!
+    const rep3 = await collectSessions({ vaultDir, adapters: [adapter] });
+    assert.equal(rep3.totals.skipped_unchanged, 0);
+    assert.ok(rep3.alerts.some((a) => a.code === "EMPTY_ON_NON_TRIVIAL_FILE"));
+
+    // Once native file returns to valid format, normal collect recovers cleanly without --force
+    const recoveredLines =
+      validLines +
+      JSON.stringify({
+        type: "user",
+        uuid: "u2",
+        timestamp: "2026-12-23T10:05:01.000Z",
+        cwd: tmp,
+        message: { role: "user", content: "Recovered turn" },
+      }) +
+      "\n";
+    fs.writeFileSync(nativeFile, recoveredLines, "utf8");
+    const laterTime = new Date(Date.now() + 10_000);
+    fs.utimesSync(nativeFile, laterTime, laterTime);
+
+    const rep4 = await collectSessions({ vaultDir, adapters: [adapter] });
+    assert.equal(rep4.totals.collected, 1);
+    assert.equal(rep4.alerts.length, 0);
+    assert.equal(resolveSessionById(vaultDir, "11111111-2222-3333-4444-555555555555").session.events.length, 3);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issue 8: audit --staged reads Git staging index content instead of working tree content", async () => {
+    const tmp = makeTempDir("xzctx-staged-index-");
+    const vaultDir = path.join(tmp, "vault");
+    initVault({ vaultDir, device: "mac-a" });
+    configureGitUser(vaultDir);
+
+    await collectSessions({
+      vaultDir,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "codex", native_id: "stg-1", source_path: "/mock/stg.jsonl", mtime_ms: 1000, size_bytes: 300 },
+            raw: {
+              agent: "codex",
+              native_id: "stg-1",
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:01:00Z",
+              title: "Staged Index Audit",
+              events: [
+                { type: "user", ts: "2026-12-23T10:00:01Z", text: "Check staged index" },
+                { type: "assistant", ts: "2026-12-23T10:00:02Z", text: "Clean text" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+
+    const sess = resolveSessionById(vaultDir, "stg-1");
+    const cleanContent = fs.readFileSync(sess.abs_path, "utf8");
+    const fakeStagedKey = ["ghp", "11223344556677889900zzyyxx"].join("_");
+
+    // Stage the secret version, then clean ONLY the working tree without re-staging
+    fs.writeFileSync(sess.abs_path, cleanContent.replace("Clean text", `Staged ${fakeStagedKey}`), "utf8");
+    execFileSync("git", ["add", "--", sess.entry.rel_path], { cwd: vaultDir });
+    fs.writeFileSync(sess.abs_path, cleanContent, "utf8");
+
+    // Working-tree audit is clean, BUT staged audit MUST catch the secret in the index!
+    assert.equal(auditVault({ vaultDir }).clean, true);
+    const stagedReport = auditVault({ vaultDir, stagedOnly: true });
+    assert.equal(stagedReport.files_scanned, 1);
+    assert.equal(stagedReport.clean, false);
+    assert.ok(stagedReport.high_count >= 1);
+
+    // Reverse: stage clean content, write secret ONLY in working tree -> staged audit is clean!
+    execFileSync("git", ["add", "--", sess.entry.rel_path], { cwd: vaultDir });
+    fs.writeFileSync(sess.abs_path, cleanContent.replace("Clean text", `Unstaged ${fakeStagedKey}`), "utf8");
+    assert.equal(auditVault({ vaultDir, stagedOnly: true }).clean, true);
+    assert.equal(auditVault({ vaultDir }).clean, false);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issue 9: restoring a parent session does NOT restore independently deleted fork branches or their subagents", async () => {
+    const tmp = makeTempDir("xzctx-restore-fork-");
+    const vaultDir = path.join(tmp, "vault");
+    initVault({ vaultDir, device: "mac-a", initGit: false });
+
+    const adapter = makeMockAdapter([
+      {
+        ref: { agent: "codex", native_id: "orig-main", source_path: "/mock/orig.jsonl", mtime_ms: 1000, size_bytes: 400 },
+        raw: {
+          agent: "codex",
+          native_id: "orig-main",
+          created_at: "2026-12-23T10:00:00Z",
+          updated_at: "2026-12-23T10:05:00Z",
+          title: "Original Session",
+          events: [
+            { type: "user", ts: "2026-12-23T10:00:01Z", text: "Root task" },
+            { type: "assistant", ts: "2026-12-23T10:05:00Z", text: "Root done" },
+          ],
+        },
+      },
+      {
+        ref: { agent: "codex", native_id: "orig-spawn", source_path: "/mock/orig-spawn.jsonl", mtime_ms: 1001, size_bytes: 300, parent_native_id: "orig-main", subagent_role: "worker" },
+        raw: {
+          agent: "codex",
+          native_id: "orig-spawn",
+          created_at: "2026-12-23T10:01:00Z",
+          updated_at: "2026-12-23T10:02:00Z",
+          lineage: { parent_native_id: "orig-main", relation: "spawn", role: "worker" },
+          events: [
+            { type: "user", ts: "2026-12-23T10:01:00Z", text: "Orig sub" },
+            { type: "assistant", ts: "2026-12-23T10:02:00Z", text: "Orig sub done" },
+          ],
+        },
+      },
+      {
+        ref: { agent: "codex", native_id: "fork-branch", source_path: "/mock/fork.jsonl", mtime_ms: 1002, size_bytes: 400, parent_native_id: "orig-main" },
+        raw: {
+          agent: "codex",
+          native_id: "fork-branch",
+          created_at: "2026-12-23T11:00:00Z",
+          updated_at: "2026-12-23T11:05:00Z",
+          title: "Independent Fork",
+          lineage: { parent_native_id: "orig-main", relation: "fork" },
+          events: [
+            { type: "user", ts: "2026-12-23T11:00:01Z", text: "Fork exploration" },
+            { type: "assistant", ts: "2026-12-23T11:05:00Z", text: "Fork answer" },
+          ],
+        },
+      },
+      {
+        ref: { agent: "codex", native_id: "fork-spawn", source_path: "/mock/fork-spawn.jsonl", mtime_ms: 1003, size_bytes: 300, parent_native_id: "fork-branch", subagent_role: "reviewer" },
+        raw: {
+          agent: "codex",
+          native_id: "fork-spawn",
+          created_at: "2026-12-23T11:01:00Z",
+          updated_at: "2026-12-23T11:02:00Z",
+          lineage: { parent_native_id: "fork-branch", relation: "spawn", role: "reviewer" },
+          events: [
+            { type: "user", ts: "2026-12-23T11:01:00Z", text: "Fork sub" },
+            { type: "assistant", ts: "2026-12-23T11:02:00Z", text: "Fork sub done" },
+          ],
+        },
+      },
+    ]);
+
+    await collectSessions({ vaultDir, adapters: [adapter] });
+    const origId = resolveSessionById(vaultDir, "orig-main").entry.id;
+    const origSpawnId = resolveSessionById(vaultDir, "orig-spawn").entry.id;
+    const forkId = resolveSessionById(vaultDir, "fork-branch").entry.id;
+    const forkSpawnId = resolveSessionById(vaultDir, "fork-spawn").entry.id;
+
+    // 1. Delete independent fork first -> tombstones fork + fork-spawn
+    deleteSession(vaultDir, forkId);
+    // 2. Delete original session -> tombstones orig + orig-spawn
+    deleteSession(vaultDir, origId);
+    assert.equal(loadTombstones(vaultDir).length, 4);
+
+    // 3. Restore ONLY original session -> must restore ONLY orig + orig-spawn, NOT fork or fork-spawn!
+    const restOrig = restoreSession(vaultDir, origId);
+    assert.deepEqual(
+      restOrig.restored.map((t) => t.id).sort(),
+      [origId, origSpawnId].sort(),
+    );
+    assert.deepEqual(
+      loadTombstones(vaultDir).map((t) => t.id).sort(),
+      [forkId, forkSpawnId].sort(),
+    );
+
+    // 4. Re-collect -> fork & fork-spawn must stay tombstoned and NOT resurrect
+    await collectSessions({ vaultDir, adapters: [adapter] });
+    const manifestIds = readManifest(vaultDir, true).map((m) => m.id).sort();
+    assert.deepEqual(manifestIds, [origId, origSpawnId].sort());
+
+    // 5. Explicitly restoring fork restores fork + fork-spawn cleanly
+    const restFork = restoreSession(vaultDir, forkId);
+    assert.deepEqual(
+      restFork.restored.map((t) => t.id).sort(),
+      [forkId, forkSpawnId].sort(),
+    );
+    assert.equal(loadTombstones(vaultDir).length, 0);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issue 10: resolves multi-level subagent lineage (main -> child -> grandchild), nested paths, root_id, and intermediate subagent_ref", async () => {
+    const tmp = makeTempDir("xzctx-multilevel-sub-");
+    const vaultDir = path.join(tmp, "vault");
+    initVault({ vaultDir, device: "mac-a", initGit: false });
+
+    // Intentionally give grandchild the newest mtime_ms so discovery order puts grandchild first
+    const makeTreeAdapter = (grandchildReply: string, grandchildMtime: number) =>
+      makeMockAdapter([
+        {
+          ref: { agent: "claude-code", native_id: "lvl0-main", source_path: "/mock/m.jsonl", mtime_ms: 1000, size_bytes: 500 },
+          raw: {
+            agent: "claude-code",
+            native_id: "lvl0-main",
+            created_at: "2026-12-23T10:00:00Z",
+            updated_at: "2026-12-23T10:10:00Z",
+            title: "Multi Level Orchestrator",
+            events: [
+              { type: "user", ts: "2026-12-23T10:00:01Z", text: "Coordinate research and verification" },
+              { type: "assistant", ts: "2026-12-23T10:10:00Z", text: "Orchestration done." },
+            ],
+          },
+        },
+        {
+          ref: { agent: "claude-code", native_id: "lvl1-child", source_path: "/mock/c.jsonl", mtime_ms: 2000, size_bytes: 400, parent_native_id: "lvl0-main", subagent_role: "researcher" },
+          raw: {
+            agent: "claude-code",
+            native_id: "lvl1-child",
+            created_at: "2026-12-23T10:01:00Z",
+            updated_at: "2026-12-23T10:08:00Z",
+            lineage: { parent_native_id: "lvl0-main", relation: "spawn", role: "researcher" },
+            events: [
+              { type: "user", ts: "2026-12-23T10:01:01Z", text: "Delegate verification to grandchild" },
+              { type: "assistant", ts: "2026-12-23T10:08:00Z", text: "Research summary complete." },
+            ],
+          },
+        },
+        {
+          ref: { agent: "claude-code", native_id: "lvl2-grandchild", source_path: "/mock/g.jsonl", mtime_ms: grandchildMtime, size_bytes: 350, parent_native_id: "lvl1-child", subagent_role: "verifier" },
+          raw: {
+            agent: "claude-code",
+            native_id: "lvl2-grandchild",
+            created_at: "2026-12-23T10:02:00Z",
+            updated_at: "2026-12-23T10:06:00Z",
+            lineage: { parent_native_id: "lvl1-child", relation: "spawn", role: "verifier" },
+            events: [
+              { type: "user", ts: "2026-12-23T10:02:01Z", text: "Run deep check" },
+              { type: "assistant", ts: "2026-12-23T10:06:00Z", text: grandchildReply },
+            ],
+          },
+        },
+      ]);
+
+    const rep1 = await collectSessions({
+      vaultDir,
+      adapters: [makeTreeAdapter("Grandchild verification v1 passed.", 3000)],
+    });
+    assert.equal(rep1.totals.collected, 3);
+    assert.equal(rep1.totals.subagents, 2);
+
+    const main = resolveSessionById(vaultDir, "lvl0-main");
+    const child = resolveSessionById(vaultDir, "lvl1-child");
+    const grandchild = resolveSessionById(vaultDir, "lvl2-grandchild");
+
+    // Verify full lineage chain: root_id must point to top-level main for BOTH child and grandchild
+    assert.equal(child.session.meta.lineage?.parent_id, main.entry.id);
+    assert.equal(child.session.meta.lineage?.root_id, main.entry.id);
+    assert.equal(grandchild.session.meta.lineage?.parent_id, child.entry.id);
+    assert.equal(grandchild.session.meta.lineage?.root_id, main.entry.id);
+
+    // Verify grandchild is clustered inside child.subagents/, NOT an orphan path
+    const expectedChildSubDir = `${child.entry.rel_path.slice(0, -".jsonl".length)}.subagents/`;
+    assert.ok(
+      grandchild.entry.rel_path.startsWith(expectedChildSubDir),
+      `Expected grandchild under "${expectedChildSubDir}", got "${grandchild.entry.rel_path}"`,
+    );
+
+    // Verify BOTH main -> child AND child -> grandchild have valid, resolvable subagent_ref links
+    const mainRef = main.session.events.find(
+      (e) => e.type === "subagent_ref" && e.child_id === child.entry.id,
+    );
+    assert.ok(mainRef && mainRef.type === "subagent_ref");
+    assert.equal(
+      path.resolve(path.dirname(main.abs_path), mainRef.child_path),
+      child.abs_path,
+    );
+
+    const childRef = child.session.events.find(
+      (e) => e.type === "subagent_ref" && e.child_id === grandchild.entry.id,
+    );
+    assert.ok(childRef && childRef.type === "subagent_ref", "Intermediate subagent must have subagent_ref to grandchild");
+    assert.equal(
+      path.resolve(path.dirname(child.abs_path), childRef.child_path),
+      grandchild.abs_path,
+    );
+    assert.ok(childRef.summary?.includes("Grandchild verification v1 passed."));
+
+    // Incremental update to grandchild alone must refresh intermediate child's subagent_ref summary
+    await collectSessions({
+      vaultDir,
+      adapters: [makeTreeAdapter("Grandchild verification v2 updated.", 4000)],
+    });
+    const childUpdated = resolveSessionById(vaultDir, "lvl1-child");
+    const childRefUpdated = childUpdated.session.events.find(
+      (e) => e.type === "subagent_ref" && e.child_id === grandchild.entry.id,
+    );
+    assert.ok(childRefUpdated && childRefUpdated.type === "subagent_ref");
+    assert.ok(childRefUpdated.summary?.includes("Grandchild verification v2 updated."));
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issues 11 & 12: enforces CJK maxTokens and JSONL budget errors, and detects Git drift under dialogue + --turns", async () => {
+    const tmp = makeTempDir("xzctx-handoff-fixes-");
+    const vaultDir = path.join(tmp, "vault");
+    const repoDir = path.join(tmp, "repo");
+    initVault({ vaultDir, device: "mac-a", initGit: false });
+
+    fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+    configureGitUser(repoDir);
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Initial README\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "src", "other.ts"), "export const x = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+    const baseSha = execFileSync("git", ["rev-parse", "--short=8", "HEAD"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+
+    const longChineseText = "请仔细检查中文长会话的预算裁剪与漂移检测表现。".repeat(300); // ~6600 CJK chars (~19.8KB UTF-8, ~4950 tokens)
+    await collectSessions({
+      vaultDir,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "hf-fix-1", source_path: "/mock/hffix.jsonl", mtime_ms: 1000, size_bytes: 22_000 },
+            raw: {
+              agent: "claude-code",
+              native_id: "hf-fix-1",
+              cwd_abs: repoDir,
+              git_branch: "main",
+              git_commit: baseSha,
+              created_at: "2026-12-23T10:00:00Z",
+              updated_at: "2026-12-23T10:10:00Z",
+              title: "中文交接与漂移测试",
+              events: [
+                { type: "user", ts: "2026-12-23T10:00:01Z", text: "第一轮：请阅读 README.md 并总结。" },
+                { type: "tool_call", ts: "2026-12-23T10:00:02Z", call_id: "c1", name: "read_file", args: { path: path.join(repoDir, "README.md") } },
+                { type: "tool_result", ts: "2026-12-23T10:00:03Z", call_id: "c1", ok: true, text: "# Initial README\n" },
+                { type: "assistant", ts: "2026-12-23T10:00:05Z", text: longChineseText },
+                { type: "user", ts: "2026-12-23T10:05:01Z", text: "第二轮：检查 src/other.ts。" },
+                { type: "tool_call", ts: "2026-12-23T10:05:02Z", call_id: "c2", name: "read_file", args: { path: path.join(repoDir, "src", "other.ts") } },
+                { type: "tool_result", ts: "2026-12-23T10:05:03Z", call_id: "c2", ok: true, text: "export const x = 1;\n" },
+                { type: "assistant", ts: "2026-12-23T10:05:05Z", text: "已检查 other.ts。" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+
+    // Mutate README.md in the repo after collection
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# Updated README with drift\n", "utf8");
+    const sess = resolveSessionById(vaultDir, "hf-fix-1");
+
+    // Issue 12: --profile dialogue + --turns 1 + checkGit MUST detect README.md drift (and exclude Turn 2's src/other.ts)
+    const dialogueDrift = buildSessionHandoff(vaultDir, sess.entry.id, {
+      profile: "dialogue",
+      turns: "1",
+      checkGit: true,
+      repoDir,
+    });
+    assert.equal(dialogueDrift.git_drift?.checked, true);
+    assert.deepEqual(
+      dialogueDrift.git_drift?.files.map((f) => ({ path: f.path, status: f.status })),
+      [{ path: "README.md", status: "modified_uncommitted" }],
+    );
+    assert.equal(
+      dialogueDrift.session.events.some((e) => e.type === "tool_call" || e.type === "tool_result"),
+      false,
+      "Dialogue projection must still omit tool events from the body",
+    );
+
+    // Issue 11A: 6000+ CJK chars with maxTokens: 2000 MUST trim and stay <= 2000 tokens
+    const cjkBudget = buildSessionHandoff(vaultDir, sess.entry.id, {
+      format: "md",
+      maxTokens: 2000,
+      checkGit: false,
+    });
+    assert.equal(cjkBudget.trimmed, true);
+    assert.ok(
+      cjkBudget.approx_tokens <= 2000,
+      `Expected approx_tokens <= 2000, got ${cjkBudget.approx_tokens}`,
+    );
+    assert.ok(estimateTokens(cjkBudget.content) <= 2000);
+
+    // Issue 11B: Infeasible JSONL budget (200 chars or 50 tokens) MUST throw explicit error instead of silently exceeding
+    assert.throws(
+      () =>
+        buildSessionHandoff(vaultDir, sess.entry.id, {
+          format: "jsonl",
+          maxChars: 200,
+          checkGit: false,
+        }),
+      /Budget too small for valid JSONL output/,
+    );
+    assert.throws(
+      () =>
+        buildSessionHandoff(vaultDir, sess.entry.id, {
+          format: "jsonl",
+          maxTokens: 50,
+          checkGit: false,
+        }),
+      /Budget too small for valid JSONL output/,
+    );
+
+    // Issue 11C: Feasible tight JSONL budget trims cleanly to valid Canonical JSONL within budget
+    const tightJsonl = buildSessionHandoff(vaultDir, sess.entry.id, {
+      format: "jsonl",
+      maxChars: 900,
+      checkGit: false,
+    });
+    assert.equal(tightJsonl.trimmed, true);
+    assert.ok(
+      tightJsonl.chars <= 900,
+      `Expected JSONL chars <= 900, got ${tightJsonl.chars}`,
+    );
+    const parsedJsonl = parseCanonicalJsonl(tightJsonl.content);
+    assert.equal(parsedJsonl.meta.id, sess.entry.id);
+    assert.ok(parsedJsonl.events.length >= 1);
+
+    // Issue 11D: Extreme tiny CJK/emoji budget (maxTokens=10) & dual budget remain strictly valid
+    const extremeCjk = buildSessionHandoff(vaultDir, sess.entry.id, {
+      format: "md",
+      maxTokens: 10,
+      checkGit: false,
+    });
+    assert.equal(extremeCjk.trimmed, true);
+    assert.ok(extremeCjk.approx_tokens <= 10);
+    assert.ok(estimateTokens(extremeCjk.content) <= 10);
+
+    const dualBudget = buildSessionHandoff(vaultDir, sess.entry.id, {
+      format: "md",
+      maxChars: 700,
+      maxTokens: 250,
+      checkGit: false,
+    });
+    assert.equal(dualBudget.trimmed, true);
+    assert.ok(dualBudget.chars <= 700);
+    assert.ok(dualBudget.approx_tokens <= 250);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issue 1 (mid-conflict MERGE_HEAD): aborts merge and preserves session file if Git blob read fails during autoResolveConflicts", async () => {
+    if (process.platform === "win32") return;
+    const tmp = makeTempDir("xzctx-issue1-mergehead-");
+    const bareRemote = path.join(tmp, "remote.git");
+    const vaultA = path.join(tmp, "vault-a");
+    const vaultB = path.join(tmp, "vault-b");
+    const shimDir = path.join(tmp, "git-shim");
+
+    execFileSync("git", ["init", "--bare", "-b", "main", bareRemote], { stdio: "ignore" });
+    initVault({ vaultDir: vaultA, device: "dev-a", remote: bareRemote });
+    configureGitUser(vaultA);
+
+    await collectSessions({
+      vaultDir: vaultA,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: {
+              agent: "claude-code",
+              native_id: "mergehead-fail-1",
+              source_path: "/fake/mergehead.jsonl",
+              mtime_ms: 1700000000000,
+              size_bytes: 200,
+            },
+            raw: {
+              agent: "claude-code",
+              native_id: "mergehead-fail-1",
+              title: "Merge Head Failure Test",
+              created_at: "2026-12-24T10:00:00.000Z",
+              updated_at: "2026-12-24T10:01:00.000Z",
+              events: [
+                { type: "user", native_event_id: "u1", ts: "2026-12-24T10:00:00.000Z", text: "base turn" },
+                { type: "assistant", native_event_id: "a1", ts: "2026-12-24T10:01:00.000Z", text: "base reply" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+    syncVault({ vaultDir: vaultA });
+
+    execFileSync("git", ["clone", bareRemote, vaultB], { stdio: "ignore" });
+    initVault({ vaultDir: vaultB, device: "dev-b" });
+    configureGitUser(vaultB);
+
+    const relPath = readManifest(vaultA, true)[0]!.rel_path;
+    const pathA = path.join(vaultA, relPath);
+    const pathB = path.join(vaultB, relPath);
+
+    // Diverge A and B on the same session and commit B locally first (so pre-commit audit doesn't run under the shim)
+    const parsedA = parseCanonicalJsonl(fs.readFileSync(pathA, "utf8"));
+    parsedA.events.push({ eid: "e_from_a_only", seq: 3, ts: "2026-12-24T10:02:00.000Z", type: "user", text: "remote edit A" });
+    parsedA.meta.updated_at = "2026-12-24T10:02:00.000Z";
+    fs.writeFileSync(pathA, serializeCanonicalJsonl(parsedA), "utf8");
+    syncVault({ vaultDir: vaultA });
+
+    const parsedB = parseCanonicalJsonl(fs.readFileSync(pathB, "utf8"));
+    parsedB.events.push({ eid: "e_from_b_only", seq: 3, ts: "2026-12-24T10:03:00.000Z", type: "user", text: "local edit B" });
+    parsedB.meta.updated_at = "2026-12-24T10:03:00.000Z";
+    const expectedLocalContent = serializeCanonicalJsonl(parsedB);
+    fs.writeFileSync(pathB, expectedLocalContent, "utf8");
+    execFileSync("git", ["add", "--", relPath], { cwd: vaultB });
+    execFileSync("git", ["commit", "-m", "dev-b-local"], { cwd: vaultB, stdio: "ignore" });
+
+    // Create a git shim that lets `git merge` enter MERGE_HEAD conflict state and ONLY fails `cat-file blob <sha>` inside autoResolveConflicts
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    fs.mkdirSync(shimDir, { recursive: true });
+    const shimMarker = path.join(tmp, "catfile-hit.flag");
+    fs.writeFileSync(
+      path.join(shimDir, "git"),
+      `#!/bin/sh
+if [ "$1" = "cat-file" ] && [ "$2" = "blob" ]; then
+  echo "$3" >> "${shimMarker}"
+  echo "fatal: simulated mid-conflict blob read failure" >&2
+  exit 128
+fi
+exec "${realGit}" "$@"
+`,
+      { mode: 0o755 },
+    );
+
+    const origPath = process.env.PATH ?? "";
+    try {
+      process.env.PATH = `${shimDir}:${origPath}`;
+      assert.throws(
+        () => syncVault({ vaultDir: vaultB }),
+        /simulated mid-conflict blob read failure/,
+      );
+    } finally {
+      process.env.PATH = origPath;
+    }
+
+    // Confirm cat-file blob was actually reached on a 40-hex stage blob SHA during active conflict resolution
+    assert.ok(fs.existsSync(shimMarker), "cat-file blob must have been invoked during autoResolveConflicts");
+    assert.match(fs.readFileSync(shimMarker, "utf8").trim(), /^[0-9a-f]{40}$/i);
+
+    // MERGE_HEAD must have been aborted cleanly and Device B's session file must remain intact
+    assert.equal(fs.existsSync(path.join(vaultB, ".git", "MERGE_HEAD")), false);
+    assert.equal(fs.existsSync(pathB), true);
+    assert.equal(fs.readFileSync(pathB, "utf8"), expectedLocalContent);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issues 3 & 5 (hardening): blocks deleted historical secrets, evil merge commits, force-staged .local/redaction.json, and 3-way merges vault.json removals", () => {
+    const tmp = makeTempDir("xzctx-issue35-hardening-");
+    const fakeGhp = ["ghp", "11223344556677889900aabbccddeeff1122"].join("_");
+    const secretLit = ["ultra", "secret", "corp", "literal", "9988"].join("-");
+
+    // A. C1 adds secret -> C2 deletes session -> first-push syncVault must still block C1
+    const bareA = path.join(tmp, "bare-a.git");
+    const vaultA = path.join(tmp, "vault-a");
+    execFileSync("git", ["init", "--bare", "-b", "main", bareA], { stdio: "ignore" });
+    initVault({ vaultDir: vaultA, device: "dev-a", remote: bareA });
+    configureGitUser(vaultA);
+    fs.mkdirSync(path.join(vaultA, "sessions/claude-code/2026-12"), { recursive: true });
+    const leakFile = path.join(vaultA, "sessions/claude-code/2026-12/deleted-leak.jsonl");
+    fs.writeFileSync(leakFile, `{"text":"${fakeGhp}"}\n`, "utf8");
+    execFileSync("git", ["add", "."], { cwd: vaultA });
+    execFileSync("git", ["commit", "-m", "c1-leak"], { cwd: vaultA, stdio: "ignore" });
+    fs.unlinkSync(leakFile);
+    execFileSync("git", ["add", "-A"], { cwd: vaultA });
+    execFileSync("git", ["commit", "-m", "c2-delete"], { cwd: vaultA, stdio: "ignore" });
+    assert.throws(
+      () => syncVault({ vaultDir: vaultA }),
+      /Pre-push secret audit blocked push/,
+    );
+
+    // B. Evil merge commit M introducing a secret only during conflict resolution (--cc)
+    const bareB = path.join(tmp, "bare-b.git");
+    const vaultB = path.join(tmp, "vault-b");
+    execFileSync("git", ["init", "--bare", "-b", "main", bareB], { stdio: "ignore" });
+    initVault({ vaultDir: vaultB, device: "dev-b", remote: bareB });
+    configureGitUser(vaultB);
+    fs.mkdirSync(path.join(vaultB, "sessions/claude-code/2026-12"), { recursive: true });
+    const mf = path.join(vaultB, "sessions/claude-code/2026-12/merge-test.jsonl");
+    fs.writeFileSync(mf, "line1\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: vaultB });
+    execFileSync("git", ["commit", "-m", "base"], { cwd: vaultB, stdio: "ignore" });
+    syncVault({ vaultDir: vaultB });
+    execFileSync("git", ["checkout", "-b", "side"], { cwd: vaultB, stdio: "ignore" });
+    fs.writeFileSync(mf, "line1\nside\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: vaultB });
+    execFileSync("git", ["commit", "-m", "side"], { cwd: vaultB, stdio: "ignore" });
+    execFileSync("git", ["checkout", "main"], { cwd: vaultB, stdio: "ignore" });
+    fs.writeFileSync(mf, "line1\nmain\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: vaultB });
+    execFileSync("git", ["commit", "-m", "main"], { cwd: vaultB, stdio: "ignore" });
+    try {
+      execFileSync("git", ["merge", "side"], { cwd: vaultB, stdio: "ignore" });
+    } catch {
+      // expected conflict
+    }
+    fs.writeFileSync(mf, `line1\nmain\nside\n{"leak":"${fakeGhp}"}\n`, "utf8");
+    execFileSync("git", ["add", "."], { cwd: vaultB });
+    execFileSync("git", ["commit", "-m", "evil-merge"], { cwd: vaultB, stdio: "ignore" });
+    assert.throws(
+      () => syncVault({ vaultDir: vaultB }),
+      /Pre-push secret audit blocked push[\s\S]*github_token/,
+    );
+
+    // C. Force-staged `.local/redaction.json` must be flagged by staged & full audit without leaking raw literals
+    const vaultC = path.join(tmp, "vault-c");
+    initVault({ vaultDir: vaultC, device: "dev-c" });
+    configureGitUser(vaultC);
+    saveLocalRedactionConfig(vaultC, { redact_patterns: [], redact_literals: [secretLit] });
+    execFileSync("git", ["add", "-f", ".local/redaction.json"], { cwd: vaultC });
+    const stagedLocal = auditVault({ vaultDir: vaultC, stagedOnly: true });
+    assert.equal(stagedLocal.high_count, 1);
+    assert.equal(stagedLocal.findings[0]?.rule, "tracked_local_redaction");
+    assert.equal(JSON.stringify(stagedLocal).includes(secretLit), false);
+
+    const fullLocal = auditVault({ vaultDir: vaultC });
+    assert.ok(fullLocal.findings.some((f) => f.rule === "tracked_local_redaction"));
+    assert.equal(JSON.stringify(fullLocal).includes(secretLit), false);
+
+    // D. 3-way vault.json conflict merge honors removal of deprecated redact_literals on one device
+    const bareD = path.join(tmp, "bare-d.git");
+    const vD1 = path.join(tmp, "vault-d1");
+    const vD2 = path.join(tmp, "vault-d2");
+    execFileSync("git", ["init", "--bare", "-b", "main", bareD], { stdio: "ignore" });
+    initVault({ vaultDir: vD1, device: "dev-1", remote: bareD });
+    configureGitUser(vD1);
+    const vjson1 = getVaultConfigPath(vD1);
+    const baseCfg = JSON.parse(fs.readFileSync(vjson1, "utf8")) as Record<string, unknown>;
+    fs.writeFileSync(vjson1, `${JSON.stringify({ ...baseCfg, redact_literals: [secretLit] }, null, 2)}\n`, "utf8");
+    syncVault({ vaultDir: vD1, forcePushSecrets: true });
+
+    execFileSync("git", ["clone", bareD, vD2], { stdio: "ignore" });
+    initVault({ vaultDir: vD2, device: "dev-2" });
+    configureGitUser(vD2);
+
+    // Device 1 migrates redact_literals out of vault.json and adds a pattern (conflicting hunk with Device 2)
+    fs.writeFileSync(
+      vjson1,
+      `${JSON.stringify({ ...baseCfg, default_profile: "default", redact_patterns: ["^CORP_A_[0-9]+$"] }, null, 2)}\n`,
+      "utf8",
+    );
+    syncVault({ vaultDir: vD1 });
+
+    // Device 2 modifies default_profile and adds another pattern on the legacy vault.json (still carrying redact_literals)
+    const vjson2 = getVaultConfigPath(vD2);
+    fs.writeFileSync(
+      vjson2,
+      `${JSON.stringify({ ...baseCfg, default_profile: "slim", redact_patterns: ["^CORP_B_[0-9]+$"], redact_literals: [secretLit] }, null, 2)}\n`,
+      "utf8",
+    );
+    execFileSync("git", ["add", "vault.json"], { cwd: vD2 });
+    execFileSync("git", ["commit", "-m", "dev2-edit-profile"], { cwd: vD2, stdio: "ignore" });
+
+    // Merge must auto-resolve vault.json WITHOUT resurrecting the deleted redact_literals
+    const resD2 = syncVault({ vaultDir: vD2, forcePushSecrets: true });
+    assert.ok(resD2.conflicts_auto_merged.includes("vault.json"));
+    const mergedCfg = JSON.parse(fs.readFileSync(vjson2, "utf8")) as {
+      default_profile: string;
+      redact_patterns: string[];
+      redact_literals?: string[];
+    };
+    assert.equal(mergedCfg.default_profile, "slim");
+    assert.deepEqual([...mergedCfg.redact_patterns].sort(), ["^CORP_A_[0-9]+$", "^CORP_B_[0-9]+$"]);
+    assert.equal("redact_literals" in mergedCfg, false);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issue 6 (hardening): merges cleanly on freshly cloned vault without manifest, preserves identical no-ts foreign text, and handles v0.2.0 upgrade without local_eids", async () => {
+    const tmp = makeTempDir("xzctx-issue6-hardening-");
+
+    // A. Freshly cloned vault (no .local/manifest.jsonl) where Device B has a different title
+    const bare = path.join(tmp, "bare.git");
+    const vaultA = path.join(tmp, "vault-a");
+    const vaultB = path.join(tmp, "vault-b");
+    execFileSync("git", ["init", "--bare", "-b", "main", bare], { stdio: "ignore" });
+    initVault({ vaultDir: vaultA, device: "dev-a", remote: bare });
+    configureGitUser(vaultA);
+
+    await collectSessions({
+      vaultDir: vaultA,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "cloned-shared", source_path: "/fake/a.jsonl", mtime_ms: 1000, size_bytes: 200 },
+            raw: {
+              agent: "claude-code",
+              native_id: "cloned-shared",
+              title: "Title From Device A",
+              created_at: "2026-12-24T10:00:00.000Z",
+              updated_at: "2026-12-24T10:05:00.000Z",
+              events: [
+                { type: "user", native_event_id: "u1", ts: "2026-12-24T10:00:00.000Z", text: "shared start" },
+                { type: "assistant", native_event_id: "a1", ts: "2026-12-24T10:01:00.000Z", text: "shared reply" },
+                { type: "user", native_event_id: "uA", ts: "2026-12-24T10:05:00.000Z", text: "exclusive from device A" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+    syncVault({ vaultDir: vaultA });
+
+    execFileSync("git", ["clone", bare, vaultB], { stdio: "ignore" });
+    assert.equal(fs.existsSync(getManifestPath(vaultB)), false);
+    await collectSessions({
+      vaultDir: vaultB,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "cloned-shared", source_path: "/fake/b.jsonl", mtime_ms: 2000, size_bytes: 200 },
+            raw: {
+              agent: "claude-code",
+              native_id: "cloned-shared",
+              title: "Title From Device B",
+              created_at: "2026-12-24T10:00:00.000Z",
+              updated_at: "2026-12-24T10:06:00.000Z",
+              events: [
+                { type: "user", native_event_id: "u1", ts: "2026-12-24T10:00:00.000Z", text: "shared start" },
+                { type: "assistant", native_event_id: "a1", ts: "2026-12-24T10:01:00.000Z", text: "shared reply" },
+                { type: "user", native_event_id: "uB", ts: "2026-12-24T10:06:00.000Z", text: "exclusive from device B" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+    const monthDirB = path.join(vaultB, "sessions/claude-code/2026-12");
+    const filesB = fs.readdirSync(monthDirB).filter((f) => f.endsWith(".jsonl"));
+    assert.equal(filesB.length, 1, `Expected 1 merged session file, got: ${filesB.join(", ")}`);
+    const mergedB = parseCanonicalJsonl(fs.readFileSync(path.join(monthDirB, filesB[0]!), "utf8"));
+    const mergedTexts = mergedB.events.map((e) => ("text" in e ? e.text : ""));
+    assert.ok(mergedTexts.includes("exclusive from device A"));
+    assert.ok(mergedTexts.includes("exclusive from device B"));
+
+    // B. Identical short text ("continue") without timestamps on Device A and Device B
+    const vaultC = path.join(tmp, "vault-c");
+    initVault({ vaultDir: vaultC, device: "dev-b" });
+    await collectSessions({
+      vaultDir: vaultC,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "nots-shared", source_path: "/fake/c.jsonl", mtime_ms: 1000, size_bytes: 200 },
+            raw: {
+              agent: "claude-code",
+              native_id: "nots-shared",
+              created_at: "2026-12-24T10:00:00.000Z",
+              events: [
+                { type: "user", native_event_id: "u1", text: "start" },
+                { type: "assistant", native_event_id: "a1", text: "ok" },
+                { type: "user", native_event_id: "uB", text: "continue" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+    const fpC = path.join(vaultC, readManifest(vaultC, false)[0]!.rel_path);
+    const diskC = parseCanonicalJsonl(fs.readFileSync(fpC, "utf8"));
+    diskC.events.push({ eid: "e_foreign_dup1", seq: 4, type: "user", text: "continue" });
+    diskC.events.push({ eid: "e_foreign_dup2", seq: 5, type: "assistant", text: "foreign reply from A" });
+    fs.writeFileSync(fpC, serializeCanonicalJsonl(diskC), "utf8");
+
+    await collectSessions({
+      vaultDir: vaultC,
+      adapters: [
+        makeMockAdapter([
+          {
+            ref: { agent: "claude-code", native_id: "nots-shared", source_path: "/fake/c.jsonl", mtime_ms: 2000, size_bytes: 300 },
+            raw: {
+              agent: "claude-code",
+              native_id: "nots-shared",
+              created_at: "2026-12-24T10:00:00.000Z",
+              events: [
+                { type: "user", native_event_id: "u1", text: "start" },
+                { type: "assistant", native_event_id: "a1", text: "ok" },
+                { type: "user", native_event_id: "uB", text: "continue" },
+                { type: "user", native_event_id: "uB2", text: "new local turn" },
+              ],
+            },
+          },
+        ]),
+      ],
+    });
+    const afterC = parseCanonicalJsonl(fs.readFileSync(fpC, "utf8"));
+    assert.ok(afterC.events.some((e) => e.eid === "e_foreign_dup1"));
+    assert.ok(afterC.events.some((e) => e.eid === "e_foreign_dup2"));
+
+    // C. v0.2.0 upgrade path (watermark lacks local_eids) + no-ID local re-redaction + foreign event scrubbing
+    const vaultD = path.join(tmp, "vault-d");
+    initVault({ vaultDir: vaultD, device: "dev-b" });
+    const corpHost = ["internal", "upgrade", "host", "corp"].join(".");
+    const upgradeAdapter = makeMockAdapter([
+      {
+        ref: { agent: "claude-code", native_id: "upgrade-v020", source_path: "/fake/u.jsonl", mtime_ms: 1000, size_bytes: 200 },
+        raw: {
+          agent: "claude-code",
+          native_id: "upgrade-v020",
+          title: "Upgrade Path",
+          created_at: "2026-12-24T10:00:00.000Z",
+          updated_at: "2026-12-24T10:02:00.000Z",
+          events: [
+            { type: "user", ts: "2026-12-24T10:00:00.000Z", text: `call ${corpHost}` },
+            { type: "assistant", ts: "2026-12-24T10:01:00.000Z", text: `done ${corpHost}` },
+          ],
+        },
+      },
+    ]);
+    await collectSessions({ vaultDir: vaultD, adapters: [upgradeAdapter] });
+    const wms = loadWatermarks(vaultD);
+    delete wms["/fake/u.jsonl"]!.local_eids;
+    saveWatermarks(vaultD, wms);
+
+    const fpD = path.join(vaultD, readManifest(vaultD, false)[0]!.rel_path);
+    const diskD = parseCanonicalJsonl(fs.readFileSync(fpD, "utf8"));
+    diskD.events.push({
+      eid: "e_foreign_u_a",
+      seq: 3,
+      ts: "2026-12-24T10:03:00.000Z",
+      type: "user",
+      text: `device A hit ${corpHost}`,
+    });
+    fs.writeFileSync(fpD, serializeCanonicalJsonl(diskD), "utf8");
+
+    saveLocalRedactionConfig(vaultD, { redact_patterns: [], redact_literals: [corpHost] });
+    await collectSessions({ vaultDir: vaultD, adapters: [upgradeAdapter], force: true });
+    const rawAfterD = fs.readFileSync(fpD, "utf8");
+    const parsedAfterD = parseCanonicalJsonl(rawAfterD);
+    assert.equal(rawAfterD.includes(corpHost), false);
+    assert.equal(parsedAfterD.events.length, 3, "No duplicate shifted-eid local events; foreign event preserved");
+    assert.ok(parsedAfterD.events.some((e) => e.eid === "e_foreign_u_a"));
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("Issues 7, 9 & 10 (hardening): keeps drifted untitled parent path stable for new children, resolves 4-level & cyclic subagents, and isolates legacy v0.2.0 fork tombstones", async () => {
+    const tmp = makeTempDir("xzctx-issue7910-hardening-");
+
+    // A. Untitled existing parent drifts in a later month while a brand-new child arrives
+    const vaultA = path.join(tmp, "vault-a");
+    initVault({ vaultDir: vaultA, device: "dev-a" });
+    let drifted = false;
+    const driftTreeAdapter: SessionAdapter = {
+      agent: "claude-code",
+      async *discover() {
+        yield {
+          agent: "claude-code",
+          native_id: "main-untitled",
+          source_path: "/fake/main.jsonl",
+          mtime_ms: drifted ? Date.parse("2026-12-15T10:00:00Z") : Date.parse("2026-04-01T10:00:00Z"),
+          size_bytes: 500,
+        };
+        if (drifted) {
+          yield {
+            agent: "claude-code",
+            native_id: "child-new",
+            source_path: "/fake/child-new.jsonl",
+            mtime_ms: Date.parse("2026-12-15T10:01:00Z"),
+            size_bytes: 500,
+            parent_native_id: "main-untitled",
+          };
+        }
+      },
+      async extract(ref) {
+        if (ref.native_id === "main-untitled") {
+          if (drifted) {
+            return {
+              agent: "claude-code",
+              native_id: "main-untitled",
+              events: [],
+              diagnostics: {
+                total_lines: 10,
+                parse_errors: 0,
+                unknown_record_types: { v2_msg: 10 },
+                unknown_block_types: {},
+              },
+            };
+          }
+          return {
+            agent: "claude-code",
+            native_id: "main-untitled",
+            created_at: "2026-04-01T10:00:00Z",
+            events: [
+              { type: "user", text: "---" },
+              { type: "assistant", text: "ok" },
+            ],
+          };
+        }
+        return {
+          agent: "claude-code",
+          native_id: "child-new",
+          created_at: "2026-12-15T10:01:00Z",
+          lineage: { parent_native_id: "main-untitled", relation: "spawn", role: "worker2" },
+          events: [
+            { type: "user", text: "child task" },
+            { type: "assistant", text: "child done" },
+          ],
+        };
+      },
+    };
+    await collectSessions({ vaultDir: vaultA, adapters: [driftTreeAdapter] });
+    drifted = true;
+    await collectSessions({ vaultDir: vaultA, adapters: [driftTreeAdapter] });
+    const manifestA = readManifest(vaultA, false);
+    const mainA = manifestA.find((m) => m.native_id === "main-untitled")!;
+    const childA = manifestA.find((m) => m.native_id === "child-new")!;
+    assert.ok(mainA.rel_path.includes("/2026-04/"));
+    assert.ok(
+      childA.rel_path.startsWith(`${mainA.rel_path.slice(0, -".jsonl".length)}.subagents/`),
+      `Expected child under real parent .subagents dir, got ${childA.rel_path}`,
+    );
+
+    // B. 4-level incremental subagent tree + cyclic parent_native_id termination
+    const vaultB = path.join(tmp, "vault-b");
+    initVault({ vaultDir: vaultB, device: "dev-b" });
+    let phase = 1;
+    const deepAdapter: SessionAdapter = {
+      agent: "claude-code",
+      async *discover() {
+        yield { agent: "claude-code", native_id: "lvl0", source_path: "/fake/0.jsonl", mtime_ms: 1000, size_bytes: 200 };
+        yield { agent: "claude-code", native_id: "lvl1", source_path: "/fake/1.jsonl", mtime_ms: 1001, size_bytes: 200, parent_native_id: "lvl0" };
+        if (phase >= 2) {
+          yield { agent: "claude-code", native_id: "lvl2", source_path: "/fake/2.jsonl", mtime_ms: 2000, size_bytes: 200, parent_native_id: "lvl1" };
+          yield { agent: "claude-code", native_id: "lvl3", source_path: "/fake/3.jsonl", mtime_ms: 2001, size_bytes: 200, parent_native_id: "lvl2" };
+        }
+        yield { agent: "claude-code", native_id: "cycA", source_path: "/fake/ca.jsonl", mtime_ms: 1002, size_bytes: 200, parent_native_id: "cycB" };
+        yield { agent: "claude-code", native_id: "cycB", source_path: "/fake/cb.jsonl", mtime_ms: 1003, size_bytes: 200, parent_native_id: "cycA" };
+      },
+      async extract(ref) {
+        const parentMap: Record<string, string> = {
+          lvl1: "lvl0",
+          lvl2: "lvl1",
+          lvl3: "lvl2",
+          cycA: "cycB",
+          cycB: "cycA",
+        };
+        const p = parentMap[ref.native_id];
+        return {
+          agent: "claude-code",
+          native_id: ref.native_id,
+          title: `Node ${ref.native_id}`,
+          created_at: "2026-12-24T10:00:00Z",
+          updated_at: "2026-12-24T10:05:00Z",
+          ...(p ? { lineage: { parent_native_id: p, relation: "spawn", role: ref.native_id } } : {}),
+          events: [
+            { type: "user", text: `Work ${ref.native_id}` },
+            { type: "assistant", text: `Finished ${ref.native_id}` },
+          ],
+        };
+      },
+    };
+    await collectSessions({ vaultDir: vaultB, adapters: [deepAdapter] });
+    phase = 2;
+    await collectSessions({ vaultDir: vaultB, adapters: [deepAdapter] });
+    const manifestB = readManifest(vaultB, false);
+    const byNat = new Map(manifestB.map((m) => [m.native_id, m]));
+    const lvl0 = byNat.get("lvl0")!;
+    const lvl1 = byNat.get("lvl1")!;
+    const lvl2 = byNat.get("lvl2")!;
+    const lvl3 = byNat.get("lvl3")!;
+    assert.equal(lvl1.lineage?.root_id, lvl0.id);
+    assert.equal(lvl2.lineage?.root_id, lvl0.id);
+    assert.equal(lvl3.lineage?.root_id, lvl0.id);
+    assert.equal(lvl3.lineage?.parent_id, lvl2.id);
+    for (const [parentEntry, childEntry] of [
+      [lvl0, lvl1],
+      [lvl1, lvl2],
+      [lvl2, lvl3],
+    ] as const) {
+      const parsed = parseCanonicalJsonl(fs.readFileSync(path.join(vaultB, parentEntry.rel_path), "utf8"));
+      const refEv = parsed.events.find(
+        (e) => e.type === "subagent_ref" && e.child_id === childEntry.id,
+      );
+      assert.ok(refEv && refEv.type === "subagent_ref");
+      const resolved = path.resolve(path.dirname(path.join(vaultB, parentEntry.rel_path)), refEv.child_path);
+      assert.equal(resolved, path.join(vaultB, childEntry.rel_path));
+    }
+    assert.ok(byNat.has("cycA") && byNat.has("cycB"));
+
+    // C. Legacy v0.2.0 tombstones (no relation field) only cascade restore to matching-timestamp descendants
+    const vaultC = path.join(tmp, "vault-c");
+    initVault({ vaultDir: vaultC, device: "dev-c" });
+    saveTombstones(vaultC, [
+      { id: "ses_parent000001", agent: "claude-code", native_id: "p1", deleted_at: "2026-12-24T12:00:00Z", device: "dev-c" },
+      { id: "ses_spawn0000001", agent: "claude-code", native_id: "s1", deleted_at: "2026-12-24T12:00:00Z", device: "dev-c", parent_id: "ses_parent000001" },
+      { id: "ses_grand0000001", agent: "claude-code", native_id: "g1", deleted_at: "2026-12-24T12:00:00Z", device: "dev-c", parent_id: "ses_spawn0000001" },
+      { id: "ses_fork00000001", agent: "claude-code", native_id: "f1", deleted_at: "2026-12-24T10:00:00Z", device: "dev-c", parent_id: "ses_parent000001" },
+      { id: "ses_forksub00001", agent: "claude-code", native_id: "fs1", deleted_at: "2026-12-24T10:00:00Z", device: "dev-c", parent_id: "ses_fork00000001" },
+    ]);
+    const restoredLegacy = restoreSession(vaultC, "ses_parent000001");
+    assert.deepEqual(
+      restoredLegacy.restored.map((t) => t.id).sort(),
+      ["ses_grand0000001", "ses_parent000001", "ses_spawn0000001"],
+    );
+    assert.deepEqual(
+      loadTombstones(vaultC).map((t) => t.id).sort(),
+      ["ses_fork00000001", "ses_forksub00001"],
+    );
 
     fs.rmSync(tmp, { recursive: true, force: true });
   });

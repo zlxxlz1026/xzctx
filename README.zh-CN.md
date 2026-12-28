@@ -28,7 +28,7 @@
 1. **JSONL 即唯一真相源（零数据库）**
    不引入难以同步的二进制 SQLite 主库。每条会话都是独立、扁平事件流的 `.jsonl` 文件（第 1 行 `meta` 元数据 + 7 种统一事件），人类、脚本和 Agent 都能直接读取。本地派生索引（`.local/manifest.jsonl` / `watermarks.json` / `health.json`）永不进 Git，随时可重建。
 2. **高保真去噪与瘦身（实测压缩 85%–95%）**
-   自动剥离固定 System Prompt、Tool Schema、厂商注入的 XML 脚手架、加密思考密文与工具签名、多 MB 生图 base64，以及常见密钥（`sk-*`、`ghp_*`、`Bearer`、JSON/环境变量 Token、本机家目录路径）。默认省略大块 `read` 文件返回体和大段整文件 `write` 入参（`> 1.5 KB`），同时**保留 `<= 1.5 KB` 的精准小改动 diff、8 KB 报错输出、8 KB 高价值计划/子代理结果和 24 KB 压缩摘要**。
+   自动剥离固定 System Prompt、Tool Schema、厂商注入的 XML 脚手架、加密思考密文与工具签名、多 MB 生图 base64，以及常见密钥（`sk-*`、`ghp_*`、`Bearer`、结构化环境变量/请求头/JSON 凭证、本机家目录路径；自定义敏感脱敏词 `redact_literals` 统一放在不进 Git 的 `.local/redaction.json` 中，避免明文同步）。默认省略大块 `read` 文件返回体和大段整文件 `write` 入参（`> 1.5 KB`），同时**保留 `<= 1.5 KB` 的精准小改动 diff、8 KB 报错输出、8 KB 高价值计划/子代理结果和 24 KB 压缩摘要**。
 3. **按 Agent 物理隔离 + 子代理原生聚簇**
    目录固定为 `sessions/<agent>/<YYYY-MM>/<YYYYMMDD-HHmm>__<标题摘要>__<id8>.jsonl`，一眼看清来源且文件名稳定不乱飘；子代理（Subagent）自动聚簇在同前缀 `*.subagents/sub__<角色>__<id8>.jsonl` 下，主会话通过 `subagent_ref` 相对路径指针实现渐进式上下文披露。
 4. **私有 Git 多端无冲突同步 & 无损元数据标注**

@@ -1264,7 +1264,8 @@ function createWebAppCore(opts: WebServerOptions = {}): WebAppCore {
         msg.startsWith("Invalid turn") ||
         msg.startsWith("Turn selector") ||
         msg.startsWith("Selection matched 0") ||
-        msg.startsWith("Unknown retention profile")
+        msg.startsWith("Unknown retention profile") ||
+        msg.startsWith("Budget too small")
       ) {
         sendJson(res, 400, { error: msg });
         return;

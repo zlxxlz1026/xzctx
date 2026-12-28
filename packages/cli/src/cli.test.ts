@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -316,6 +316,65 @@ describe("@xzctx/cli star, delete/rm, restore, audit, flag hygiene, and find fil
       const leakRes = await captureCli(["audit", "--vault", tmp, "--strict", "--json"]);
       assert.equal(leakRes.code, 2);
       assert.ok(JSON.parse(leakRes.stdout).high_count >= 1);
+
+      // Staged audit on Git repo must read index content (even after worktree is cleaned) and handle Chinese filenames
+      execFileSync("git", ["init", "-b", "main"], { cwd: tmp, stdio: "ignore" });
+      execFileSync("git", ["config", "core.quotepath", "true"], { cwd: tmp });
+      const cjkRel = "sessions/codex/2026-12/20261224-1001__中文审计__22223333.jsonl";
+      writeSession(tmp, cjkRel, {
+        meta: {
+          v: CONTRACT_VERSION,
+          type: "meta",
+          id: "ses_222233334444",
+          native_id: "n2",
+          agent: "codex",
+          device: "test-mac",
+          project_id: "github.com/acme/demo",
+          stats: { events: 1, turns: 1, tool_calls: 0, subagents: 0 },
+          profile: "default",
+          created_at: "2026-12-24T10:01:00.000Z",
+          updated_at: "2026-12-24T10:01:00.000Z",
+        },
+        events: [{ eid: "e2", seq: 1, type: "user", text: `Staged ${fakeGhToken}` }],
+      });
+      execFileSync("git", ["add", "--", cjkRel], { cwd: tmp });
+      // Overwrite worktree with clean text without re-staging
+      writeSession(tmp, cjkRel, {
+        meta: {
+          v: CONTRACT_VERSION,
+          type: "meta",
+          id: "ses_222233334444",
+          native_id: "n2",
+          agent: "codex",
+          device: "test-mac",
+          project_id: "github.com/acme/demo",
+          stats: { events: 1, turns: 1, tool_calls: 0, subagents: 0 },
+          profile: "default",
+          created_at: "2026-12-24T10:01:00.000Z",
+          updated_at: "2026-12-24T10:01:00.000Z",
+        },
+        events: [{ eid: "e2", seq: 1, type: "user", text: "Cleaned worktree only" }],
+      });
+      const stagedLeakRes = await captureCli(["audit", "--vault", tmp, "--staged", "--strict", "--json"]);
+      assert.equal(stagedLeakRes.code, 2);
+      const stagedReport = JSON.parse(stagedLeakRes.stdout) as { files_scanned: number; high_count: number };
+      assert.equal(stagedReport.files_scanned, 1);
+      assert.ok(stagedReport.high_count >= 1);
+
+      // Infeasible JSONL handoff budget via CLI fails clearly with non-zero exit code
+      const tinyJsonlRes = await captureCli([
+        "handoff",
+        "ses_111122223333",
+        "--vault",
+        tmp,
+        "--format",
+        "jsonl",
+        "--max-chars",
+        "150",
+        "--no-git-check",
+      ]);
+      assert.equal(tinyJsonlRes.code, 1);
+      assert.match(tinyJsonlRes.stderr, /Budget too small for valid JSONL/);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

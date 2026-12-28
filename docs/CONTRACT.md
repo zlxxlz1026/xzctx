@@ -76,6 +76,7 @@ flowchart LR
 │   └── xzcode/
 └── .local/                               # 全部 .gitignore，每台机器独立维护
     ├── device.json                       # 本机 device_id、原生扫描目录覆盖项
+    ├── redaction.json                    # 本地专属脱敏词（redact_literals / redact_patterns，永不进 Git）
     ├── watermarks.json                   # 上游文件增量游标 (path -> { mtimeMs, size, lastSeq })
     ├── health.json                       # Schema Drift 健康快照（各 Adapter 状态与漂移告警，供 doctor / Web UI 使用）
     ├── manifest.jsonl                    # 全库轻量索引（每会话一行，含 agent/project_id/device，本地派生）

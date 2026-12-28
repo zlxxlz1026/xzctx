@@ -1116,6 +1116,23 @@ describe("@xzctx/web server API and static SPA serving", () => {
         `${h.url}/api/sessions/ses_aaaa11110001/export?turns=99-1`,
       );
       assert.equal(rBadTurns.status, 400);
+
+      // Infeasible JSONL handoff budget -> 400 with clear error message
+      const rTinyJsonl = await fetch(
+        `${h.url}/api/sessions/ses_aaaa11110001/handoff`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            format: "jsonl",
+            max_chars: 120,
+            check_git: false,
+          }),
+        },
+      );
+      assert.equal(rTinyJsonl.status, 400);
+      const tinyErr = (await rTinyJsonl.json()) as { error: string };
+      assert.match(tinyErr.error, /Budget too small for valid JSONL/);
     } finally {
       await h.close();
     }

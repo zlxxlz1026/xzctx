@@ -611,23 +611,38 @@ const COMMAND_ARG_KEYS = [
 
 const QUERY_ARG_KEYS = ["pattern", "query", "Query", "url", "Url"];
 
+function clipTargetOneLine(raw: string, maxChars = 140): string {
+  const oneLine = raw.trim().replace(/\s+/g, " ");
+  if (oneLine.length <= maxChars) return oneLine;
+  const codePoints = Array.from(oneLine);
+  return codePoints.length > maxChars
+    ? `${codePoints.slice(0, maxChars).join("")}...`
+    : oneLine;
+}
+
 export function extractToolTarget(
   category: ToolCategory,
   args: Record<string, unknown> | undefined,
   repoRoot?: string,
   cwdAbs?: string,
   homeDir = os.homedir(),
+  profile?: RetentionProfile,
+  customRedaction?: CustomRedactionRules,
 ): { target?: string; touchedFile?: string } {
   if (!args) return {};
+
+  const cleanBeforeClip = (raw: string): string =>
+    profile ? cleanText(raw, profile, homeDir, customRedaction) : raw;
 
   for (const k of FILE_PATH_ARG_KEYS) {
     const v = args[k];
     if (typeof v === "string" && v.trim()) {
       const normalized = normalizeRelativeFileTarget(v, repoRoot, cwdAbs, homeDir);
+      const cleaned = cleanBeforeClip(normalized);
       const isFileOp = category === "read" || category === "write";
       return {
-        target: normalized,
-        touchedFile: isFileOp ? normalized : undefined,
+        target: cleaned,
+        touchedFile: isFileOp ? cleaned : undefined,
       };
     }
   }
@@ -636,9 +651,9 @@ export function extractToolTarget(
     for (const k of COMMAND_ARG_KEYS) {
       const v = args[k];
       if (typeof v === "string" && v.trim()) {
-        const oneLine = v.trim().replace(/\s+/g, " ");
+        // Always redact BEFORE clipping to 140 chars so secrets crossing the cut boundary never leak partial prefixes
         return {
-          target: oneLine.length > 140 ? `${oneLine.slice(0, 140)}...` : oneLine,
+          target: clipTargetOneLine(cleanBeforeClip(v), 140),
         };
       }
     }
@@ -647,9 +662,8 @@ export function extractToolTarget(
   for (const k of QUERY_ARG_KEYS) {
     const v = args[k];
     if (typeof v === "string" && v.trim()) {
-      const oneLine = v.trim().replace(/\s+/g, " ");
       return {
-        target: oneLine.length > 140 ? `${oneLine.slice(0, 140)}...` : oneLine,
+        target: clipTargetOneLine(cleanBeforeClip(v), 140),
       };
     }
   }
@@ -693,26 +707,270 @@ function summarizeOmittedValue(val: unknown): Record<string, unknown> {
   };
 }
 
+const SAFE_PLACEHOLDER_VALUES = new Set([
+  "true",
+  "false",
+  "null",
+  "undefined",
+  "none",
+  "nil",
+  "empty",
+  "unset",
+]);
+
+function isNonSecretPlaceholder(val: string): boolean {
+  const trimmed = val.trim();
+  if (!trimmed) return true;
+  if (/^\[REDACTED/i.test(trimmed)) return true;
+  if (SAFE_PLACEHOLDER_VALUES.has(trimmed.toLowerCase())) return true;
+  if (
+    /^(?:\$\{?[A-Za-z_][A-Za-z0-9_.]*\}?|%[A-Za-z_][A-Za-z0-9_]*%|process\.env\.[A-Za-z_][A-Za-z0-9_]*|os\.environ(?:\.get)?\([^)]*\)|env\.[A-Za-z_][A-Za-z0-9_]*)$/i.test(
+      trimmed,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeKeyName(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function singularizeKeyHint(normKey: string): string {
+  if (normKey.endsWith("ies")) return `${normKey.slice(0, -3)}y`;
+  if (normKey.endsWith("s") && !normKey.endsWith("ss")) {
+    return normKey.slice(0, -1);
+  }
+  return normKey;
+}
+
+const AWS_SECRET_KEY_RE =
+  /(?:^|_)aws_(?:secret_access_key|session_token)$/;
+const AUTH_HEADER_KEY_RE = /^(?:proxy_)?authorization$/;
+const COOKIE_KEY_RE = /^(?:set_)?cookie$/;
+const NON_SECRET_TOKEN_KEY_RE =
+  /(?:^|_)(?:page|next|next_page|prev|previous|cursor|continuation|pagination|cancel|cancellation|csrf_meta|max|min|prompt|completion|input|output|total|cached|reasoning)_token$/;
+const STRICT_SECRET_KEY_RE =
+  /(?:^|_)(?:api_key|api_token|api_secret|secret_key|client_secret|app_secret|signing_secret|webhook_secret|jwt_secret|shared_secret|session_secret|encryption_secret|master_secret|secret|access_key|access_token|auth_token|refresh_token|private_token|bearer_token|github_token|gitlab_token|npm_token|slack_token|bot_token|session_token|id_token|oauth_token|vault_token|personal_access_token|password|passwd|passphrase|private_key|signing_key|encryption_key|master_key|auth_key|service_key|secret_value|access_key_secret)(?:_(?:prod|production|dev|development|stage|staging|test|local|base|primary|secondary|default|main|v?\d+|value|val|raw|str|string|pem|b64|base64|hex))?$/;
+const GENERIC_TOKEN_KEY_RE = /(?:^|_)token$/;
+const SENSITIVE_CONTAINER_KEYS = new Set([
+  "env",
+  "envs",
+  "environment",
+  "header",
+  "headers",
+  "auth",
+  "authentication",
+  "credential",
+  "credentials",
+  "secret",
+  "secrets",
+]);
+
+function isPlainHttpUrlWithoutCredentials(trimmed: string): boolean {
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return !parsed.username && !parsed.password;
+  } catch {
+    return !trimmed.includes("@");
+  }
+}
+
+function cleanKeyedString(
+  key: string | undefined,
+  val: string,
+  profile: RetentionProfile,
+  homeDir: string,
+  customRedaction?: CustomRedactionRules,
+  insideSensitiveContainer = false,
+): string {
+  const cleaned = cleanText(val, profile, homeDir, customRedaction);
+  if (!profile.redact_secrets || !key) return cleaned;
+
+  const normKey = normalizeKeyName(key);
+  const trimmed = cleaned.trim();
+  if (!normKey || isNonSecretPlaceholder(cleaned)) return cleaned;
+
+  // Handle `"KEY=VALUE"` entries inside `env` / `environment` arrays
+  if (
+    (normKey === "env" || normKey === "environment" || normKey === "env_var") &&
+    !AUTH_HEADER_KEY_RE.test(normKey) &&
+    !COOKIE_KEY_RE.test(normKey)
+  ) {
+    const kvMatch = /^([A-Za-z_][A-Za-z0-9_.-]{1,64})=(.+)$/s.exec(cleaned);
+    if (kvMatch) {
+      const innerKey = kvMatch[1]!;
+      const innerVal = kvMatch[2]!;
+      const redactedInner = cleanKeyedString(
+        innerKey,
+        innerVal,
+        profile,
+        homeDir,
+        customRedaction,
+        true,
+      );
+      if (redactedInner !== innerVal) {
+        return `${innerKey}=${redactedInner}`;
+      }
+    }
+  }
+
+  if (AWS_SECRET_KEY_RE.test(normKey) && trimmed.length >= 8) {
+    return "[REDACTED_AWS_SECRET]";
+  }
+
+  if (AUTH_HEADER_KEY_RE.test(normKey)) {
+    if (/^\s*Basic\s+\S+/i.test(cleaned)) {
+      return cleaned.replace(
+        /^(\s*Basic\s+)(?!\[REDACTED).+$/i,
+        "$1[REDACTED_BASIC_AUTH]",
+      );
+    }
+    if (/^\s*Bearer\s+\S+/i.test(cleaned)) {
+      return cleaned.replace(
+        /^(\s*Bearer\s+)(?!\[REDACTED).+$/i,
+        "$1[REDACTED_TOKEN]",
+      );
+    }
+    const schemeMatch = /^(\s*[A-Za-z][A-Za-z0-9_-]{1,24}\s+)(\S{8,})$/.exec(
+      cleaned,
+    );
+    if (schemeMatch) {
+      return `${schemeMatch[1]}[REDACTED_TOKEN]`;
+    }
+    if (trimmed.length >= 8) {
+      return "[REDACTED_TOKEN]";
+    }
+  }
+
+  if (COOKIE_KEY_RE.test(normKey)) {
+    if (cleaned.includes("=") || trimmed.length >= 12) {
+      return "[REDACTED_COOKIE]";
+    }
+  }
+
+  if (STRICT_SECRET_KEY_RE.test(normKey)) {
+    if (!isPlainHttpUrlWithoutCredentials(trimmed) && trimmed.length >= 4) {
+      return "[REDACTED]";
+    }
+  }
+
+  if (
+    GENERIC_TOKEN_KEY_RE.test(normKey) &&
+    !NON_SECRET_TOKEN_KEY_RE.test(normKey) &&
+    !isPlainHttpUrlWithoutCredentials(trimmed)
+  ) {
+    if (
+      (insideSensitiveContainer && trimmed.length >= 6) ||
+      (trimmed.length >= 12 && !/\s/.test(trimmed))
+    ) {
+      return "[REDACTED]";
+    }
+  }
+
+  // Guarantee parity with line-based auditVault: if the JSON-encoded key:value pair
+  // would still trigger a high-confidence secret rule, redact the value.
+  const pairJson = `${JSON.stringify(key)}:${JSON.stringify(cleaned)}`;
+  if (scanSecrets(pairJson, customRedaction).some((m) => m.severity === "high")) {
+    return "[REDACTED]";
+  }
+
+  return cleaned;
+}
+
 function cleanNestedJsonValue(
   val: unknown,
   profile: RetentionProfile,
   homeDir: string,
   customRedaction?: CustomRedactionRules,
+  keyHint?: string,
+  insideSensitiveContainer = false,
 ): unknown {
   if (typeof val === "string") {
-    return cleanText(val, profile, homeDir, customRedaction);
+    return cleanKeyedString(
+      keyHint,
+      val,
+      profile,
+      homeDir,
+      customRedaction,
+      insideSensitiveContainer,
+    );
   }
   if (Array.isArray(val)) {
+    const normContainer = keyHint ? normalizeKeyName(keyHint) : "";
+    const nextContainer =
+      insideSensitiveContainer || SENSITIVE_CONTAINER_KEYS.has(normContainer);
+    const itemKeyHint = normContainer
+      ? singularizeKeyHint(normContainer)
+      : undefined;
     return val.map((item) =>
-      cleanNestedJsonValue(item, profile, homeDir, customRedaction),
+      cleanNestedJsonValue(
+        item,
+        profile,
+        homeDir,
+        customRedaction,
+        itemKeyHint,
+        nextContainer,
+      ),
     );
   }
   if (val && typeof val === "object") {
+    const record = val as Record<string, unknown>;
+    const entries = Object.entries(record);
+    const normContainer = keyHint ? normalizeKeyName(keyHint) : "";
+    const nextContainer =
+      insideSensitiveContainer || SENSITIVE_CONTAINER_KEYS.has(normContainer);
+
+    // Handle structured `{ name/key: "API_KEY", value: "..." }` entries
+    const namedKey =
+      typeof record.name === "string"
+        ? record.name
+        : typeof record.key === "string"
+          ? record.key
+          : undefined;
+    const isKeyValuePairObj =
+      Boolean(namedKey) &&
+      (typeof record.value === "string" || typeof record.value === "number") &&
+      entries.length <= 4;
+
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      out[k] = cleanNestedJsonValue(v, profile, homeDir, customRedaction);
+    for (const [k, v] of entries) {
+      const effectiveKey = isKeyValuePairObj && k === "value" ? namedKey! : k;
+      out[k] = cleanNestedJsonValue(
+        v,
+        profile,
+        homeDir,
+        customRedaction,
+        effectiveKey,
+        nextContainer,
+      );
     }
     return out;
+  }
+  if (
+    profile.redact_secrets &&
+    keyHint &&
+    typeof val === "number" &&
+    Number.isFinite(val)
+  ) {
+    const normKey = normalizeKeyName(keyHint);
+    const strVal = String(val);
+    if (
+      (STRICT_SECRET_KEY_RE.test(normKey) && strVal.length >= 6) ||
+      scanSecrets(
+        `${JSON.stringify(keyHint)}:${JSON.stringify(val)}`,
+        customRedaction,
+      ).some((m) => m.severity === "high")
+    ) {
+      return "[REDACTED]";
+    }
   }
   return val;
 }
@@ -735,7 +993,13 @@ export function sanitizeToolArgs(
       FILE_BODY_ARG_KEYS.has(k)
     ) {
       if (inlineWriteLimit > 0 && v !== undefined) {
-        const cleanedVal = cleanNestedJsonValue(v, profile, homeDir, customRedaction);
+        const cleanedVal = cleanNestedJsonValue(
+          v,
+          profile,
+          homeDir,
+          customRedaction,
+          k,
+        );
         const bytes =
           typeof cleanedVal === "string"
             ? Buffer.byteLength(cleanedVal, "utf8")
@@ -750,7 +1014,8 @@ export function sanitizeToolArgs(
     }
 
     if (typeof v === "string") {
-      const cleaned = cleanText(v, profile, homeDir, customRedaction);
+      // Always redact (with key context) BEFORE applying byte-length truncation
+      const cleaned = cleanKeyedString(k, v, profile, homeDir, customRedaction);
       const bytes = Buffer.byteLength(cleaned, "utf8");
       if (bytes > profile.max_tool_arg_value_bytes) {
         if (profile.max_tool_arg_value_bytes <= 0) {
@@ -762,7 +1027,14 @@ export function sanitizeToolArgs(
         out[k] = cleaned;
       }
     } else if (v !== undefined) {
-      const cleanedVal = cleanNestedJsonValue(v, profile, homeDir, customRedaction);
+      // Always redact nested objects/arrays (with key context) BEFORE omitting oversized values
+      const cleanedVal = cleanNestedJsonValue(
+        v,
+        profile,
+        homeDir,
+        customRedaction,
+        k,
+      );
       const serialized = JSON.stringify(cleanedVal);
       if (serialized && Buffer.byteLength(serialized, "utf8") > profile.max_tool_arg_value_bytes * 2) {
         out[k] = summarizeOmittedValue(cleanedVal);
@@ -1000,16 +1272,14 @@ export function sanitizeSession(
           ctx.repo_root,
           raw.cwd_abs,
           homeDir,
+          profile,
+          customRedaction,
         );
         const target = ev.target
           ? cleanText(ev.target, profile, homeDir, customRedaction)
-          : extracted.target
-            ? cleanText(extracted.target, profile, homeDir, customRedaction)
-            : undefined;
+          : extracted.target;
         if (extracted.touchedFile) {
-          touchedFiles.add(
-            cleanText(extracted.touchedFile, profile, homeDir, customRedaction),
-          );
+          touchedFiles.add(extracted.touchedFile);
         }
         callInfoById.set(ev.call_id, { name: ev.name, category, target });
 
@@ -1323,4 +1593,162 @@ export function projectSession(
     },
     events: out,
   };
+}
+
+/**
+ * Re-apply a RetentionProfile's redaction and home-path stripping rules to an
+ * already-canonical event (e.g. a preserved foreign-device event during re-collect).
+ * Returns `null` if the event is excluded by the target profile.
+ */
+export function reCleanCanonicalEvent(
+  ev: CanonicalEvent,
+  profile: RetentionProfile,
+  homeDir = os.homedir(),
+  customRedaction?: CustomRedactionRules,
+): CanonicalEvent | null {
+  const allowed = new Set<EventType>(profile.include_types);
+  if (!allowed.has(ev.type)) return null;
+  if (ev.type === "thinking" && !profile.keep_thinking) return null;
+
+  switch (ev.type) {
+    case "user": {
+      const text = cleanText(ev.text, profile, homeDir, customRedaction).trim();
+      const attachments = ev.attachments?.map((att) => ({
+        ...att,
+        ...(att.name
+          ? { name: cleanText(att.name, profile, homeDir, customRedaction) }
+          : {}),
+        ...(att.path
+          ? { path: cleanText(att.path, profile, homeDir, customRedaction) }
+          : {}),
+      }));
+      if (!text && (!attachments || attachments.length === 0)) return null;
+      return {
+        ...ev,
+        text,
+        ...(attachments ? { attachments } : {}),
+      };
+    }
+
+    case "thinking": {
+      const cleaned = cleanText(ev.text, profile, homeDir, customRedaction).trim();
+      if (!cleaned && !ev.redacted) return null;
+      const text =
+        profile.max_thinking_bytes > 0
+          ? truncateHead(cleaned, profile.max_thinking_bytes).text
+          : cleaned;
+      return { ...ev, text };
+    }
+
+    case "assistant": {
+      const text = cleanText(ev.text, profile, homeDir, customRedaction).trim();
+      if (!text) return null;
+      return { ...ev, text };
+    }
+
+    case "tool_call": {
+      const category = ev.category ?? classifyToolName(ev.name);
+      const target = ev.target
+        ? cleanText(ev.target, profile, homeDir, customRedaction)
+        : undefined;
+      const args = sanitizeToolArgs(
+        category,
+        ev.args,
+        profile,
+        homeDir,
+        customRedaction,
+      );
+      const next: CanonicalEvent = {
+        eid: ev.eid,
+        seq: ev.seq,
+        ...(ev.ts ? { ts: ev.ts } : {}),
+        ...(ev.parent_eid ? { parent_eid: ev.parent_eid } : {}),
+        ...(ev.branch ? { branch: ev.branch } : {}),
+        type: "tool_call",
+        call_id: ev.call_id,
+        name: ev.name,
+        category,
+        ...(target ? { target } : {}),
+        ...(args ? { args } : {}),
+      };
+      return next;
+    }
+
+    case "tool_result": {
+      if (profile.only_error_tool_results && ev.ok) return null;
+      const text = ev.text
+        ? cleanText(ev.text, profile, homeDir, customRedaction)
+        : undefined;
+      const next: CanonicalEvent = {
+        eid: ev.eid,
+        seq: ev.seq,
+        ...(ev.ts ? { ts: ev.ts } : {}),
+        ...(ev.parent_eid ? { parent_eid: ev.parent_eid } : {}),
+        ...(ev.branch ? { branch: ev.branch } : {}),
+        type: "tool_result",
+        call_id: ev.call_id,
+        ok: ev.ok,
+        ...(text ? { text } : {}),
+        ...(ev.truncated ? { truncated: ev.truncated } : {}),
+        ...(ev.blob_ref ? { blob_ref: ev.blob_ref } : {}),
+      };
+      return next;
+    }
+
+    case "subagent_ref": {
+      return {
+        ...ev,
+        ...(ev.prompt_brief
+          ? {
+              prompt_brief: cleanText(
+                ev.prompt_brief,
+                profile,
+                homeDir,
+                customRedaction,
+              ).slice(0, 300),
+            }
+          : {}),
+        ...(ev.summary
+          ? {
+              summary: cleanText(
+                ev.summary,
+                profile,
+                homeDir,
+                customRedaction,
+              ).slice(0, 600),
+            }
+          : {}),
+      };
+    }
+
+    case "checkpoint": {
+      const checkpointLimit = profile.max_checkpoint_bytes ?? 24_576;
+      const cleaned = ev.text
+        ? cleanText(ev.text, profile, homeDir, customRedaction)
+        : undefined;
+      const text =
+        cleaned && checkpointLimit > 0
+          ? truncateHead(cleaned, checkpointLimit).text
+          : cleaned;
+      const data = ev.data
+        ? (cleanNestedJsonValue(
+            ev.data,
+            profile,
+            homeDir,
+            customRedaction,
+          ) as Record<string, unknown>)
+        : undefined;
+      return {
+        eid: ev.eid,
+        seq: ev.seq,
+        ...(ev.ts ? { ts: ev.ts } : {}),
+        ...(ev.parent_eid ? { parent_eid: ev.parent_eid } : {}),
+        ...(ev.branch ? { branch: ev.branch } : {}),
+        type: "checkpoint",
+        kind: ev.kind,
+        ...(text ? { text } : {}),
+        ...(data ? { data } : {}),
+      };
+    }
+  }
 }

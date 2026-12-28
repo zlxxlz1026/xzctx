@@ -231,10 +231,22 @@ export const VaultConfigSchema = z.object({
   profiles: z.record(RetentionProfileSchema).default({}),
   /** Optional user-defined regex strings scrubbed by sanitizer & checked by `xzctx audit`. */
   redact_patterns: z.array(z.string()).default([]),
-  /** Optional exact sensitive strings (internal hosts, tokens, org slugs) scrubbed verbatim. */
-  redact_literals: z.array(z.string()).default([]),
+  /**
+   * Deprecated in Git-tracked `vault.json`: sensitive literals MUST live in
+   * `.local/redaction.json` so plaintext secrets are never synced to Git.
+   * Kept optional only for backward-compatible parsing & `xzctx audit` detection.
+   */
+  redact_literals: z.array(z.string()).optional(),
 });
 export type VaultConfig = z.infer<typeof VaultConfigSchema>;
+
+export const LocalRedactionConfigSchema = z.object({
+  /** Local-only user-defined regex patterns scrubbed by sanitizer & checked by `xzctx audit` (never synced to Git). */
+  redact_patterns: z.array(z.string()).default([]),
+  /** Local-only exact sensitive strings (internal hosts, tokens, org slugs) scrubbed verbatim (never synced to Git). */
+  redact_literals: z.array(z.string()).default([]),
+});
+export type LocalRedactionConfig = z.infer<typeof LocalRedactionConfigSchema>;
 
 export const TombstoneRecordSchema = z.object({
   id: z.string().min(1),
@@ -244,6 +256,7 @@ export const TombstoneRecordSchema = z.object({
   device: z.string().min(1),
   title: z.string().optional(),
   parent_id: z.string().min(1).optional(),
+  relation: LineageRelationSchema.optional(),
 });
 export type TombstoneRecord = z.infer<typeof TombstoneRecordSchema>;
 

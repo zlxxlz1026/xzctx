@@ -3,15 +3,18 @@ import os from "node:os";
 import path from "node:path";
 import {
   buildSessionRelPath,
+  classifyToolName,
   cleanSessionTitle,
   cleanText,
   computeRelativeChildPath,
   computeSessionId,
   parseCanonicalJsonl,
+  reCleanCanonicalEvent,
   resolveProfile,
   resolveProjectIdentity,
   sanitizeSession,
   serializeCanonicalJsonl,
+  type CanonicalEvent,
   type CanonicalSession,
   type CustomRedactionRules,
   type DriftAlert,
@@ -23,8 +26,10 @@ import {
 } from "@xzctx/contract";
 import { getAdaptersByFilter } from "@xzctx/adapters";
 import {
+  getManifestPath,
   initVault,
   loadDeviceConfig,
+  loadEffectiveRedactionRules,
   loadProjectRoots,
   loadVaultConfig,
   loadWatermarks,
@@ -35,7 +40,11 @@ import {
 } from "./config.js";
 import { loadHealthSnapshot, saveHealthSnapshot } from "./health.js";
 import { withVaultLock } from "./lock.js";
-import { readManifest, rebuildManifest } from "./manifest.js";
+import {
+  readManifest,
+  rebuildManifest,
+  scanManifestEntries,
+} from "./manifest.js";
 import { buildTombstoneLookup, loadTombstoneLookup } from "./tombstones.js";
 
 export interface AgentCollectStats {
@@ -88,6 +97,15 @@ interface ExtractedItem {
   parentNativeId?: string;
 }
 
+interface PlannedItem {
+  item: ExtractedItem;
+  existingRelPath?: string;
+  plannedRelPath: string;
+  parentNativeId?: string;
+  parentRelPath?: string;
+  resolvedLineage?: SessionMeta["lineage"];
+}
+
 interface ChildLinkInfo {
   child_id: string;
   rel_path: string;
@@ -115,41 +133,51 @@ function derivePreviewTitle(
     : undefined;
   if (explicitCleaned) return explicitCleaned;
 
-  const firstUser = raw.events.find(
-    (e): e is Extract<typeof e, { type: "user" }> =>
-      e.type === "user" && e.text.trim().length > 0,
-  )?.text;
-  if (!firstUser) return undefined;
-  return cleanSessionTitle(
-    cleanText(firstUser, profile, homeDir, customRedaction),
-  );
+  for (const e of raw.events) {
+    if (e.type !== "user") continue;
+    const cleaned = cleanText(e.text, profile, homeDir, customRedaction).trim();
+    if (!cleaned) continue;
+    return cleanSessionTitle(cleaned);
+  }
+  return undefined;
 }
 
-function chooseStableRelPath(
+/**
+ * Pure stable path planning (no filesystem side effects).
+ * Keeps an existing titled path stable to avoid Git rename churn, and only
+ * upgrades an untitled existing path when the candidate actually adds a title slug.
+ */
+function planStableRelPath(
   candidateRelPath: string,
   existingRelPath: string | undefined,
-  vaultDir: string,
-  dryRun: boolean,
 ): string {
   if (!existingRelPath || existingRelPath === candidateRelPath) {
     return candidateRelPath;
   }
-  // Once a session already has a titled path on disk, keep it stable to avoid Git rename churn
-  if (filenameHasTitleSlug(existingRelPath)) {
+  if (
+    filenameHasTitleSlug(existingRelPath) ||
+    !filenameHasTitleSlug(candidateRelPath)
+  ) {
     return existingRelPath;
   }
-  // Upgrading an untitled file to a titled filename: remove the old file to guarantee 1 file per session
-  if (!dryRun) {
-    const oldAbs = path.join(vaultDir, existingRelPath);
-    if (fs.existsSync(oldAbs)) {
-      try {
-        fs.unlinkSync(oldAbs);
-      } catch {
-        // ignore
-      }
+  return candidateRelPath;
+}
+
+function cleanupReplacedUntitledPath(
+  oldRelPath: string | undefined,
+  newRelPath: string,
+  vaultDir: string,
+): void {
+  if (!oldRelPath || oldRelPath === newRelPath) return;
+  if (filenameHasTitleSlug(oldRelPath)) return;
+  const oldAbs = path.join(vaultDir, oldRelPath);
+  if (fs.existsSync(oldAbs)) {
+    try {
+      fs.unlinkSync(oldAbs);
+    } catch {
+      // ignore
     }
   }
-  return candidateRelPath;
 }
 
 function deriveSubagentSummary(session: CanonicalSession): string | undefined {
@@ -172,6 +200,242 @@ function deriveSubagentSummaryFromFile(absPath: string): string | undefined {
   }
 }
 
+function eventContentFingerprint(ev: CanonicalEvent): string {
+  switch (ev.type) {
+    case "user":
+    case "assistant":
+    case "thinking":
+      return `${ev.type}\0${ev.ts ?? ""}\0${ev.branch ?? ""}\0${ev.text}`;
+    case "tool_call":
+      return `${ev.type}\0${ev.call_id}\0${ev.name}\0${ev.target ?? ""}`;
+    case "tool_result":
+      return `${ev.type}\0${ev.call_id}\0${ev.ok ? "1" : "0"}`;
+    case "subagent_ref":
+      return `${ev.type}\0${ev.child_id}`;
+    case "checkpoint":
+      return `${ev.type}\0${ev.ts ?? ""}\0${ev.kind}\0${ev.text ?? ""}`;
+  }
+}
+
+function withAnchorTimestamps(
+  events: CanonicalEvent[],
+): Array<{ ev: CanonicalEvent; anchorTs: string; origSeq: number }> {
+  let lastTs = "";
+  return events.map((ev) => {
+    if (ev.ts) lastTs = ev.ts;
+    return {
+      ev,
+      anchorTs: ev.ts ?? lastTs,
+      origSeq: ev.seq,
+    };
+  });
+}
+
+/**
+ * Merge a freshly collected local session with any foreign-device events already present
+ * in the vaulted JSONL file (e.g. from prior cross-device Git semantic merges):
+ * - Matching `eid`s ALWAYS take the freshly sanitized local event (so re-redaction updates them).
+ * - Events recorded in `prevLocalEids` (produced by this device's prior local collect) that no
+ *   longer appear in `fresh` are dropped (allowing no-ID re-redaction or local rewinds to update).
+ * - Remaining events from `existing` are preserved as foreign-device events, re-cleaned with
+ *   current redaction rules & profile, and deduplicated against `fresh` content fingerprints.
+ */
+function mergeFreshWithExistingForeignEvents(
+  fresh: CanonicalSession,
+  existing: CanonicalSession,
+  prevLocalEids: string[] | undefined,
+  profile: RetentionProfile,
+  homeDir: string,
+  customRedaction?: CustomRedactionRules,
+): CanonicalSession {
+  const freshEids = new Set(fresh.events.map((e) => e.eid));
+  const existingEids = new Set(existing.events.map((e) => e.eid));
+  const localEidSet = prevLocalEids ? new Set(prevLocalEids) : undefined;
+  // Build a multiset of fingerprints ONLY for fresh events whose `eid` did NOT already
+  // match `existing` directly. This deduplicates no-ID local events whose `eid` shifted
+  // on re-redaction (even when `prevLocalEids` is absent on upgraded/cloned vaults) without
+  // falsely dropping legitimate foreign events that share short text (e.g. "continue").
+  const unmatchedFreshFpCounts = new Map<string, number>();
+  for (const ev of fresh.events) {
+    if (existingEids.has(ev.eid)) continue;
+    const fp = eventContentFingerprint(ev);
+    unmatchedFreshFpCounts.set(fp, (unmatchedFreshFpCounts.get(fp) ?? 0) + 1);
+  }
+  const freshSubagentChildIds = new Set(
+    fresh.events
+      .filter((e): e is Extract<CanonicalEvent, { type: "subagent_ref" }> => e.type === "subagent_ref")
+      .map((e) => e.child_id),
+  );
+
+  const existingAnchored = withAnchorTimestamps(existing.events);
+  const preservedForeign: Array<{
+    ev: CanonicalEvent;
+    anchorTs: string;
+    origSeq: number;
+  }> = [];
+
+  for (const item of existingAnchored) {
+    const ev = item.ev;
+    if (freshEids.has(ev.eid)) continue;
+    if (localEidSet?.has(ev.eid)) continue;
+
+    const cleaned = reCleanCanonicalEvent(ev, profile, homeDir, customRedaction);
+    if (!cleaned) continue;
+    if (
+      cleaned.type === "subagent_ref" &&
+      freshSubagentChildIds.has(cleaned.child_id)
+    ) {
+      continue;
+    }
+    const fp = eventContentFingerprint(cleaned);
+    const remainingFp = unmatchedFreshFpCounts.get(fp) ?? 0;
+    if (remainingFp > 0) {
+      if (remainingFp === 1) unmatchedFreshFpCounts.delete(fp);
+      else unmatchedFreshFpCounts.set(fp, remainingFp - 1);
+      continue;
+    }
+
+    preservedForeign.push({
+      ev: cleaned,
+      anchorTs: item.anchorTs,
+      origSeq: item.origSeq,
+    });
+  }
+
+  if (preservedForeign.length === 0) {
+    return fresh;
+  }
+
+  const combined = [...withAnchorTimestamps(fresh.events), ...preservedForeign];
+  combined.sort((a, b) => {
+    if (a.anchorTs !== b.anchorTs) return a.anchorTs.localeCompare(b.anchorTs);
+    if (a.origSeq !== b.origSeq) return a.origSeq - b.origSeq;
+    return a.ev.eid.localeCompare(b.ev.eid);
+  });
+
+  let turns = 0;
+  let toolCalls = 0;
+  let subagents = 0;
+  const foreignTouchedFiles = new Set<string>();
+  const renumbered: CanonicalEvent[] = combined.map((entry, idx) => {
+    const ev = entry.ev;
+    if (ev.type === "user") turns += 1;
+    if (ev.type === "tool_call") {
+      toolCalls += 1;
+      if (ev.target) {
+        const cat = ev.category ?? classifyToolName(ev.name);
+        if (cat === "read" || cat === "write") {
+          foreignTouchedFiles.add(ev.target);
+        }
+      }
+    }
+    if (ev.type === "subagent_ref") subagents += 1;
+    return { ...ev, seq: idx + 1 };
+  });
+
+  const filesTouched = Array.from(
+    new Set([...(fresh.meta.files_touched ?? []), ...foreignTouchedFiles]),
+  )
+    .sort()
+    .slice(0, 200);
+  const tags = Array.from(
+    new Set([...(existing.meta.tags ?? []), ...(fresh.meta.tags ?? [])]),
+  ).sort();
+
+  const createdAt =
+    existing.meta.created_at < fresh.meta.created_at
+      ? existing.meta.created_at
+      : fresh.meta.created_at;
+  const updatedAt =
+    existing.meta.updated_at > fresh.meta.updated_at
+      ? existing.meta.updated_at
+      : fresh.meta.updated_at;
+
+  const tokensIn =
+    fresh.meta.stats.tokens_in !== undefined ||
+    existing.meta.stats.tokens_in !== undefined
+      ? Math.max(fresh.meta.stats.tokens_in ?? 0, existing.meta.stats.tokens_in ?? 0)
+      : undefined;
+  const tokensOut =
+    fresh.meta.stats.tokens_out !== undefined ||
+    existing.meta.stats.tokens_out !== undefined
+      ? Math.max(fresh.meta.stats.tokens_out ?? 0, existing.meta.stats.tokens_out ?? 0)
+      : undefined;
+
+  return {
+    meta: {
+      ...fresh.meta,
+      created_at: createdAt,
+      updated_at: updatedAt,
+      ...(filesTouched.length > 0 ? { files_touched: filesTouched } : {}),
+      ...(tags.length > 0 ? { tags } : {}),
+      stats: {
+        events: renumbered.length,
+        turns,
+        tool_calls: toolCalls,
+        subagents,
+        ...(tokensIn !== undefined ? { tokens_in: tokensIn } : {}),
+        ...(tokensOut !== undefined ? { tokens_out: tokensOut } : {}),
+      },
+    },
+    events: renumbered,
+  };
+}
+
+/**
+ * Topologically order extracted items parent-before-child so arbitrarily deep trees
+ * (main -> child -> grandchild -> ...) resolve root_id and nested .subagents/ paths cleanly.
+ */
+function orderExtractedTopDown(extracted: ExtractedItem[]): ExtractedItem[] {
+  const byNative = new Map<string, ExtractedItem>();
+  for (const item of extracted) {
+    byNative.set(item.raw.native_id, item);
+  }
+
+  const childrenByParent = new Map<string, ExtractedItem[]>();
+  const batchRoots: ExtractedItem[] = [];
+
+  for (const item of extracted) {
+    const pid =
+      item.parentNativeId && item.parentNativeId !== item.raw.native_id
+        ? item.parentNativeId
+        : undefined;
+    if (pid && byNative.has(pid)) {
+      const list = childrenByParent.get(pid) ?? [];
+      list.push(item);
+      childrenByParent.set(pid, list);
+    } else {
+      batchRoots.push(item);
+    }
+  }
+
+  const ordered: ExtractedItem[] = [];
+  const visited = new Set<string>();
+  const queue: ExtractedItem[] = [...batchRoots];
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (visited.has(cur.raw.native_id)) continue;
+    visited.add(cur.raw.native_id);
+    ordered.push(cur);
+    for (const ch of childrenByParent.get(cur.raw.native_id) ?? []) {
+      if (!visited.has(ch.raw.native_id)) {
+        queue.push(ch);
+      }
+    }
+  }
+
+  // Append any cyclic entries deterministically so nothing is ever dropped
+  for (const item of extracted) {
+    if (!visited.has(item.raw.native_id)) {
+      visited.add(item.raw.native_id);
+      ordered.push(item);
+    }
+  }
+
+  return ordered;
+}
+
 async function runCollectUnlocked(
   vaultDir: string,
   opts: CollectOptions,
@@ -186,10 +450,8 @@ async function runCollectUnlocked(
     opts.profile ?? vaultCfg.default_profile,
     vaultCfg.profiles,
   );
-  const customRedaction: CustomRedactionRules = {
-    patterns: vaultCfg.redact_patterns,
-    literals: vaultCfg.redact_literals,
-  };
+  const customRedaction: CustomRedactionRules =
+    loadEffectiveRedactionRules(vaultDir);
   const watermarks = opts.dryRun ? {} : loadWatermarks(vaultDir);
   const projectRoots = opts.dryRun ? {} : loadProjectRoots(vaultDir);
   let projectRootsChanged = false;
@@ -204,7 +466,11 @@ async function runCollectUnlocked(
     ? loadTombstoneLookup(vaultDir)
     : buildTombstoneLookup([]);
   const existingManifest = fs.existsSync(vaultDir)
-    ? readManifest(vaultDir, false)
+    ? opts.dryRun
+      ? fs.existsSync(getManifestPath(vaultDir))
+        ? readManifest(vaultDir, false)
+        : scanManifestEntries(vaultDir)
+      : rebuildManifest(vaultDir)
     : [];
 
   // Map existing sessions by `${agent}:${native_id}` and by canonical `id`
@@ -308,7 +574,17 @@ async function runCollectUnlocked(
           const raw = await adapter.extract(ref);
           if (!raw) {
             stat.skipped_empty += 1;
-            if (ref.size_bytes >= NON_TRIVIAL_EMPTY_BYTES) {
+            const existing = knownSessionByNative.get(
+              `${ref.agent}:${ref.native_id}`,
+            );
+            const hasExisting = Boolean(
+              existing?.rel_path &&
+                fs.existsSync(path.join(vaultDir, existing.rel_path)),
+            );
+            if (
+              ref.size_bytes >= NON_TRIVIAL_EMPTY_BYTES ||
+              (hasExisting && ref.size_bytes > 0)
+            ) {
               suspiciousEmptyPaths.push(ref.source_path);
             }
             return;
@@ -401,69 +677,127 @@ async function runCollectUnlocked(
         await extractOne(ref);
       }
 
-      // If a child subagent was newly updated while its parent was skipped as unchanged,
-      // re-extract the parent too so its inline `subagent_ref` stays completely up to date.
-      const parentsToRefresh = new Set<string>();
-      for (const item of extracted) {
-        if (
-          item.parentNativeId &&
-          !extractedNativeIds.has(item.parentNativeId) &&
-          skippedRefsByNativeId.has(item.parentNativeId)
-        ) {
-          parentsToRefresh.add(item.parentNativeId);
+      // Transitively re-extract skipped ancestors whenever any descendant updated so
+      // inline `subagent_ref` links and summaries stay up to date at every depth.
+      const refreshedAncestors = new Set<string>();
+      let addedAncestors = true;
+      while (addedAncestors) {
+        addedAncestors = false;
+        const toRefresh: string[] = [];
+        for (const item of extracted) {
+          const pid = item.parentNativeId;
+          if (
+            pid &&
+            !extractedNativeIds.has(pid) &&
+            !refreshedAncestors.has(pid) &&
+            skippedRefsByNativeId.has(pid)
+          ) {
+            refreshedAncestors.add(pid);
+            toRefresh.push(pid);
+          }
+        }
+        for (const pid of toRefresh) {
+          const parentRef = skippedRefsByNativeId.get(pid);
+          if (!parentRef) continue;
+          stat.skipped_unchanged = Math.max(0, stat.skipped_unchanged - 1);
+          await extractOne(parentRef);
+          addedAncestors = true;
         }
       }
-      for (const pid of parentsToRefresh) {
-        const parentRef = skippedRefsByNativeId.get(pid);
-        if (!parentRef) continue;
-        stat.skipped_unchanged = Math.max(0, stat.skipped_unchanged - 1);
-        await extractOne(parentRef);
-      }
 
-      // Separate top-level main sessions from spawned/forked children
-      const mains = extracted.filter((x) => !x.parentNativeId);
-      const children = extracted.filter((x) => Boolean(x.parentNativeId));
+      // Pass 2A: resolve the full lineage tree & planned paths top-down (roots -> children -> grandchildren)
+      const topDown = orderExtractedTopDown(extracted);
+      const plannedTopDown: PlannedItem[] = [];
 
-      // Pre-register main paths so children can cluster right into `<main>.subagents/`
-      const mainRelPathByNative = new Map<string, string>();
-      const mainIdByNative = new Map<string, string>();
+      for (const item of topDown) {
+        const parentNativeId =
+          item.parentNativeId && item.parentNativeId !== item.raw.native_id
+            ? item.parentNativeId
+            : undefined;
+        const parentKnown = parentNativeId
+          ? knownSessionByNative.get(`${item.raw.agent}:${parentNativeId}`)
+          : undefined;
+        const parentCanonicalId = parentNativeId
+          ? (parentKnown?.id ?? computeSessionId(item.raw.agent, parentNativeId))
+          : undefined;
+        const parentRelPath = parentKnown?.rel_path;
 
-      for (const item of mains) {
+        const resolvedLineage: SessionMeta["lineage"] | undefined =
+          parentNativeId && parentCanonicalId
+            ? {
+                parent_id: parentCanonicalId,
+                root_id: parentKnown?.root_id ?? parentCanonicalId,
+                relation: item.raw.lineage?.relation ?? "spawn",
+                ...(item.raw.lineage?.spawn_call_id
+                  ? { spawn_call_id: item.raw.lineage.spawn_call_id }
+                  : {}),
+                ...(item.raw.lineage?.role ?? item.ref.subagent_role
+                  ? { role: item.raw.lineage?.role ?? item.ref.subagent_role }
+                  : {}),
+              }
+            : undefined;
+
         const createdAt =
           item.raw.created_at ?? new Date(item.ref.mtime_ms).toISOString();
         const existing = knownSessionByNative.get(
           `${item.raw.agent}:${item.raw.native_id}`,
         );
-        const candidateRel = buildSessionRelPath({
-          id: item.canonicalId,
-          agent: item.raw.agent,
-          created_at: createdAt,
-          title: derivePreviewTitle(
-            item.raw,
-            profile,
-            homeDir,
-            customRedaction,
-          ),
-        });
-        const relPath = chooseStableRelPath(
-          candidateRel,
-          existing?.rel_path,
-          vaultDir,
-          Boolean(opts.dryRun),
+        const existingOnDisk = Boolean(
+          existing?.rel_path &&
+            fs.existsSync(path.join(vaultDir, existing.rel_path)),
         );
-        mainRelPathByNative.set(item.raw.native_id, relPath);
-        mainIdByNative.set(item.raw.native_id, item.canonicalId);
+        const rawHasDialogue = item.raw.events.some(
+          (e) => e.type === "user" || e.type === "assistant",
+        );
+        const dPre = item.raw.diagnostics;
+        const hasSpikePre = Boolean(
+          dPre && dPre.total_lines >= 5 && dPre.parse_errors / dPre.total_lines > 0.1,
+        );
+        const preserveExistingPath =
+          existingOnDisk &&
+          ((profile.skip_empty_sessions && !rawHasDialogue) || hasSpikePre);
+
+        const previewTitle = derivePreviewTitle(
+          item.raw,
+          profile,
+          homeDir,
+          customRedaction,
+        );
+        const candidateRel = buildSessionRelPath(
+          {
+            id: item.canonicalId,
+            agent: item.raw.agent,
+            created_at: createdAt,
+            lineage: resolvedLineage,
+            title: previewTitle,
+          },
+          parentRelPath,
+        );
+        const plannedRelPath = preserveExistingPath
+          ? existing!.rel_path
+          : planStableRelPath(candidateRel, existing?.rel_path);
+
+        const rootId = resolvedLineage?.root_id ?? item.canonicalId;
         knownSessionByNative.set(`${item.raw.agent}:${item.raw.native_id}`, {
           id: item.canonicalId,
-          rel_path: relPath,
-          root_id: item.canonicalId,
+          rel_path: plannedRelPath,
+          root_id: rootId,
         });
         knownNativeById.set(item.canonicalId, item.raw.native_id);
+
+        plannedTopDown.push({
+          item,
+          existingRelPath: existing?.rel_path,
+          plannedRelPath,
+          parentNativeId,
+          parentRelPath,
+          resolvedLineage,
+        });
       }
 
       // Seed childInfoByNative from existing manifest entries for this agent so that
-      // when a parent updates while its subagent is skipped as unchanged, parent
-      // `subagent_ref` links (child_path, role, summary) remain intact instead of breaking.
+      // when any parent (root or intermediate subagent) updates while its subagent is
+      // skipped as unchanged, inline `subagent_ref` links remain intact.
       const childInfoByNative = new Map<string, ChildLinkInfo>();
       for (const m of existingManifest) {
         if (m.agent !== adapter.agent) continue;
@@ -483,156 +817,9 @@ async function runCollectUnlocked(
         });
       }
 
-      // Pass 2A: sanitize & persist child/subagent sessions first so parents get real child_path + summary
-      for (const item of children) {
-        const parentNativeId = item.parentNativeId!;
-        const parentKnown = knownSessionByNative.get(
-          `${item.raw.agent}:${parentNativeId}`,
-        );
-        const parentCanonicalId =
-          mainIdByNative.get(parentNativeId) ??
-          parentKnown?.id ??
-          computeSessionId(item.raw.agent, parentNativeId);
-        const parentRelPath =
-          mainRelPathByNative.get(parentNativeId) ?? parentKnown?.rel_path;
-
-        const proj = resolveProjectIdentity(
-          item.raw.cwd_abs,
-          deviceCfg.device_id,
-        );
-        recordProjectRoot(proj.project_id, proj.repo_root);
-        const resolvedLineage: SessionMeta["lineage"] = {
-          parent_id: parentCanonicalId,
-          root_id: parentKnown?.root_id ?? parentCanonicalId,
-          relation: item.raw.lineage?.relation ?? "spawn",
-          ...(item.raw.lineage?.spawn_call_id
-            ? { spawn_call_id: item.raw.lineage.spawn_call_id }
-            : {}),
-          ...(item.raw.lineage?.role ?? item.ref.subagent_role
-            ? { role: item.raw.lineage?.role ?? item.ref.subagent_role }
-            : {}),
-        };
-
-        const session = sanitizeSession(
-          item.raw,
-          {
-            device: deviceCfg.device_id,
-            project_id: proj.project_id,
-            cwd_rel: proj.cwd_rel,
-            repo_root: proj.repo_root,
-            homeDir,
-            customRedaction,
-            isLocalNativeId: item.ref.is_local_id,
-            resolvedLineage,
-          },
-          profile,
-        );
-
-        if (!session) {
-          stat.skipped_empty += 1;
-          const d = item.raw.diagnostics;
-          const hasDriftEvidence =
-            !d ||
-            d.total_lines >= 50 ||
-            d.parse_errors > 0 ||
-            Object.keys(d.unknown_record_types).length > 0 ||
-            Object.keys(d.unknown_block_types).length > 0;
-          if (item.ref.size_bytes >= NON_TRIVIAL_EMPTY_BYTES && hasDriftEvidence) {
-            suspiciousEmptyPaths.push(item.ref.source_path);
-          }
-          if (!opts.dryRun) {
-            const existingChild = knownSessionByNative.get(
-              `${item.raw.agent}:${item.raw.native_id}`,
-            );
-            if (existingChild?.rel_path) {
-              const oldAbs = path.join(vaultDir, existingChild.rel_path);
-              if (fs.existsSync(oldAbs)) {
-                try {
-                  fs.unlinkSync(oldAbs);
-                } catch {
-                  // ignore
-                }
-              }
-            }
-            watermarks[item.ref.source_path] = {
-              mtime_ms: item.ref.mtime_ms,
-              size_bytes: item.ref.size_bytes,
-              ...(item.ref.fingerprint ? { fingerprint: item.ref.fingerprint } : {}),
-              canonical_id: item.canonicalId,
-              rel_path: "",
-              skipped_empty: true,
-            };
-          }
-          childInfoByNative.delete(item.raw.native_id);
-          continue;
-        }
-
-        const existingChild = knownSessionByNative.get(
-          `${item.raw.agent}:${item.raw.native_id}`,
-        );
-        const relPath = chooseStableRelPath(
-          buildSessionRelPath(session.meta, parentRelPath),
-          existingChild?.rel_path,
-          vaultDir,
-          Boolean(opts.dryRun),
-        );
-        const serialized = serializeCanonicalJsonl(session);
-        const outBytes = Buffer.byteLength(serialized, "utf8");
-
-        if (!opts.dryRun) {
-          // Re-check tombstones right before writing in case a concurrent delete happened mid-collect
-          const latestTomb = loadTombstoneLookup(vaultDir);
-          if (
-            latestTomb.isSessionTombstoned(
-              session.meta.id,
-              session.meta.agent,
-              session.meta.native_id,
-              item.ref.is_local_id,
-            )
-          ) {
-            stat.skipped_deleted = (stat.skipped_deleted ?? 0) + 1;
-            childInfoByNative.delete(item.raw.native_id);
-            continue;
-          }
-          writeFileAtomic(path.join(vaultDir, relPath), serialized);
-          watermarks[item.ref.source_path] = {
-            mtime_ms: item.ref.mtime_ms,
-            size_bytes: item.ref.size_bytes,
-            ...(item.ref.fingerprint ? { fingerprint: item.ref.fingerprint } : {}),
-            canonical_id: session.meta.id,
-            rel_path: relPath,
-          };
-        }
-
-        stat.collected += 1;
-        stat.subagents += 1;
-        stat.raw_bytes += item.ref.size_bytes;
-        stat.vault_bytes += outBytes;
-
-        childInfoByNative.set(item.raw.native_id, {
-          child_id: session.meta.id,
-          rel_path: relPath,
-          role: session.meta.lineage?.role,
-          summary: deriveSubagentSummary(session),
-          parent_native_id: parentNativeId,
-          from_existing_manifest: false,
-        });
-      }
-
-      // Group known + newly collected children by parent native id so parents without inline refs
-      // (or parents updated while their children remained unchanged) preserve complete links.
-      const childrenByParentNative = new Map<
-        string,
-        Array<ChildLinkInfo & { child_native_id: string }>
-      >();
-      for (const [childNativeId, info] of childInfoByNative) {
-        if (!info.parent_native_id) continue;
-        const list = childrenByParentNative.get(info.parent_native_id) ?? [];
-        list.push({ child_native_id: childNativeId, ...info });
-        childrenByParentNative.set(info.parent_native_id, list);
-      }
-
-      const resolveChildSummaryLazy = (info: ChildLinkInfo): string | undefined => {
+      const resolveChildSummaryLazy = (
+        info: ChildLinkInfo,
+      ): string | undefined => {
         if (info.summary) return info.summary;
         if (info.from_existing_manifest) {
           info.summary =
@@ -643,23 +830,33 @@ async function runCollectUnlocked(
         return info.summary;
       };
 
-      // Pass 2B: sanitize & persist main sessions with resolved relative subagent paths
-      for (const item of mains) {
-        const parentRelPath = mainRelPathByNative.get(item.raw.native_id)!;
+      // Pass 2B: sanitize & persist bottom-up (leaves -> intermediate subagents -> roots)
+      // so every level receives real relative `child_path` + summary for its spawned children.
+      for (let idx = plannedTopDown.length - 1; idx >= 0; idx--) {
+        const plan = plannedTopDown[idx]!;
+        const { item } = plan;
+
         const proj = resolveProjectIdentity(
           item.raw.cwd_abs,
           deviceCfg.device_id,
         );
         recordProjectRoot(proj.project_id, proj.repo_root);
 
-        // Ensure any discovered or previously vaulted children for this parent are referenced
+        // Attach `subagent_ref` for any discovered or previously vaulted `spawn` children
         const existingRefIds = new Set(
           item.raw.events
             .filter((e) => e.type === "subagent_ref")
             .map((e) => (e.type === "subagent_ref" ? e.child_native_id : "")),
         );
-        const linkedChildren =
-          childrenByParentNative.get(item.raw.native_id) ?? [];
+        const linkedChildren: Array<ChildLinkInfo & { child_native_id: string }> =
+          [];
+        for (const [childNativeId, info] of childInfoByNative) {
+          if (info.parent_native_id === item.raw.native_id) {
+            linkedChildren.push({ child_native_id: childNativeId, ...info });
+          }
+        }
+        linkedChildren.sort((a, b) => a.child_id.localeCompare(b.child_id));
+
         const augmentedEvents = [...item.raw.events];
         for (const ch of linkedChildren) {
           if (!existingRefIds.has(ch.child_native_id)) {
@@ -668,7 +865,10 @@ async function runCollectUnlocked(
               ts: item.raw.updated_at,
               child_native_id: ch.child_native_id,
               child_id: ch.child_id,
-              child_path: computeRelativeChildPath(parentRelPath, ch.rel_path),
+              child_path: computeRelativeChildPath(
+                plan.plannedRelPath,
+                ch.rel_path,
+              ),
               role: ch.role,
               summary: resolveChildSummaryLazy(ch),
               status: "completed",
@@ -686,12 +886,16 @@ async function runCollectUnlocked(
             homeDir,
             customRedaction,
             isLocalNativeId: item.ref.is_local_id,
+            resolvedLineage: plan.resolvedLineage,
             childSessionResolver: (childNativeId) => {
               const found = childInfoByNative.get(childNativeId);
               if (!found) return undefined;
               return {
                 child_id: found.child_id,
-                child_path: computeRelativeChildPath(parentRelPath, found.rel_path),
+                child_path: computeRelativeChildPath(
+                  plan.plannedRelPath,
+                  found.rel_path,
+                ),
                 role: found.role,
                 summary: resolveChildSummaryLazy(found),
               };
@@ -700,74 +904,148 @@ async function runCollectUnlocked(
           profile,
         );
 
+        const existingDiskRelPath =
+          plan.existingRelPath &&
+          fs.existsSync(path.join(vaultDir, plan.existingRelPath))
+            ? plan.existingRelPath
+            : fs.existsSync(path.join(vaultDir, plan.plannedRelPath))
+              ? plan.plannedRelPath
+              : undefined;
+        const hasExistingSnapshot = Boolean(existingDiskRelPath);
+
+        const d = item.raw.diagnostics;
+        const hasParseOrSchemaDrift = Boolean(
+          d &&
+            (d.parse_errors > 0 ||
+              Object.keys(d.unknown_record_types).length > 0 ||
+              Object.keys(d.unknown_block_types).length > 0),
+        );
+        const hasParseErrorSpike = Boolean(
+          d && d.total_lines >= 5 && d.parse_errors / d.total_lines > 0.1,
+        );
+
         if (!session) {
           stat.skipped_empty += 1;
-          const d = item.raw.diagnostics;
           const hasDriftEvidence =
-            !d ||
-            d.total_lines >= 50 ||
-            d.parse_errors > 0 ||
-            Object.keys(d.unknown_record_types).length > 0 ||
-            Object.keys(d.unknown_block_types).length > 0;
-          if (item.ref.size_bytes >= NON_TRIVIAL_EMPTY_BYTES && hasDriftEvidence) {
+            hasParseOrSchemaDrift || !d || d.total_lines >= 50;
+          const isSuspiciousEmpty =
+            (item.ref.size_bytes >= NON_TRIVIAL_EMPTY_BYTES && hasDriftEvidence) ||
+            (hasExistingSnapshot && item.ref.size_bytes > 0);
+          if (isSuspiciousEmpty) {
             suspiciousEmptyPaths.push(item.ref.source_path);
           }
-          if (!opts.dryRun) {
-            const oldAbs = path.join(vaultDir, parentRelPath);
-            if (fs.existsSync(oldAbs)) {
-              try {
-                fs.unlinkSync(oldAbs);
-              } catch {
-                // ignore
-              }
-            }
+
+          // When parse anomalies, protocol drift, or an existing valid snapshot exist,
+          // preserve the last known good snapshot on disk and DO NOT advance watermarks.
+          if (
+            !opts.dryRun &&
+            !hasParseOrSchemaDrift &&
+            !isSuspiciousEmpty &&
+            !hasExistingSnapshot
+          ) {
             watermarks[item.ref.source_path] = {
               mtime_ms: item.ref.mtime_ms,
               size_bytes: item.ref.size_bytes,
-              ...(item.ref.fingerprint ? { fingerprint: item.ref.fingerprint } : {}),
+              ...(item.ref.fingerprint
+                ? { fingerprint: item.ref.fingerprint }
+                : {}),
               canonical_id: item.canonicalId,
               rel_path: "",
               skipped_empty: true,
             };
+            childInfoByNative.delete(item.raw.native_id);
           }
           continue;
         }
 
-        const finalRelPath = chooseStableRelPath(
-          buildSessionRelPath(session.meta),
-          parentRelPath,
-          vaultDir,
-          Boolean(opts.dryRun),
-        );
-        const serialized = serializeCanonicalJsonl(session);
+        // Do not overwrite an existing valid snapshot with a severely corrupted partial parse
+        if (hasParseErrorSpike && hasExistingSnapshot) {
+          continue;
+        }
+
+        const freshLocalEids = session.events.map((e) => e.eid);
+        let finalSession = session;
+
+        // Preserve cross-device events already merged into the vaulted JSONL while
+        // allowing local updates & re-redaction to replace this device's own events.
+        if (existingDiskRelPath) {
+          try {
+            const existingParsed = parseCanonicalJsonl(
+              fs.readFileSync(path.join(vaultDir, existingDiskRelPath), "utf8"),
+            );
+            if (existingParsed.meta.id === session.meta.id) {
+              const prevWm = watermarks[item.ref.source_path];
+              finalSession = mergeFreshWithExistingForeignEvents(
+                session,
+                existingParsed,
+                prevWm?.local_eids,
+                profile,
+                homeDir,
+                customRedaction,
+              );
+            }
+          } catch {
+            // If existing file on disk is unreadable/corrupted, fall back to freshly extracted session
+          }
+        }
+
+        const finalRelPath = plan.plannedRelPath;
+        const serialized = serializeCanonicalJsonl(finalSession);
         const outBytes = Buffer.byteLength(serialized, "utf8");
 
         if (!opts.dryRun) {
+          // Re-check tombstones right before writing in case a concurrent delete happened mid-collect
           const latestTomb = loadTombstoneLookup(vaultDir);
           if (
             latestTomb.isSessionTombstoned(
-              session.meta.id,
-              session.meta.agent,
-              session.meta.native_id,
+              finalSession.meta.id,
+              finalSession.meta.agent,
+              finalSession.meta.native_id,
               item.ref.is_local_id,
             )
           ) {
             stat.skipped_deleted = (stat.skipped_deleted ?? 0) + 1;
+            childInfoByNative.delete(item.raw.native_id);
             continue;
           }
           writeFileAtomic(path.join(vaultDir, finalRelPath), serialized);
-          watermarks[item.ref.source_path] = {
-            mtime_ms: item.ref.mtime_ms,
-            size_bytes: item.ref.size_bytes,
-            ...(item.ref.fingerprint ? { fingerprint: item.ref.fingerprint } : {}),
-            canonical_id: session.meta.id,
-            rel_path: finalRelPath,
-          };
+          cleanupReplacedUntitledPath(
+            plan.existingRelPath,
+            finalRelPath,
+            vaultDir,
+          );
+          if (!hasParseErrorSpike) {
+            watermarks[item.ref.source_path] = {
+              mtime_ms: item.ref.mtime_ms,
+              size_bytes: item.ref.size_bytes,
+              ...(item.ref.fingerprint
+                ? { fingerprint: item.ref.fingerprint }
+                : {}),
+              canonical_id: finalSession.meta.id,
+              rel_path: finalRelPath,
+              local_eids: freshLocalEids,
+            };
+          }
         }
 
         stat.collected += 1;
         stat.raw_bytes += item.ref.size_bytes;
         stat.vault_bytes += outBytes;
+
+        if (
+          finalSession.meta.lineage?.relation === "spawn" &&
+          plan.parentNativeId
+        ) {
+          stat.subagents += 1;
+          childInfoByNative.set(item.raw.native_id, {
+            child_id: finalSession.meta.id,
+            rel_path: finalRelPath,
+            role: finalSession.meta.lineage.role,
+            summary: deriveSubagentSummary(finalSession),
+            parent_native_id: plan.parentNativeId,
+            from_existing_manifest: false,
+          });
+        }
       }
 
       // Emit aggregated schema drift alerts for this agent
@@ -776,9 +1054,12 @@ async function runCollectUnlocked(
           severity: "error",
           code: "EMPTY_ON_NON_TRIVIAL_FILE",
           agent: adapter.agent,
-          message: `${suspiciousEmptyPaths.length} non-trivial file(s) (>=2KB) yielded 0 user/assistant events — upstream format may have broken!`,
+          message: `${suspiciousEmptyPaths.length} non-trivial or previously collected file(s) yielded 0 user/assistant events — upstream format may have broken!`,
           sample_path: suspiciousEmptyPaths[0],
-          details: { count: suspiciousEmptyPaths.length, samples: suspiciousEmptyPaths.slice(0, 3) },
+          details: {
+            count: suspiciousEmptyPaths.length,
+            samples: suspiciousEmptyPaths.slice(0, 3),
+          },
         });
       }
 

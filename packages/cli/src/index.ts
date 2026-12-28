@@ -983,7 +983,8 @@ export async function runCli(argv: string[]): Promise<number> {
         }
         for (const t of tombs) {
           const date = t.deleted_at.slice(0, 16).replace("T", " ");
-          const subTag = t.parent_id ? ` [sub of ${t.parent_id}]` : "";
+          const relLabel = t.relation && t.relation !== "spawn" ? t.relation : "sub";
+          const subTag = t.parent_id ? ` [${relLabel} of ${t.parent_id}]` : "";
           process.stdout.write(
             `${t.id}  [${t.agent}${subTag}]  deleted=${date}  device=${t.device}${t.title ? `  "${t.title}"` : ""}\n`,
           );

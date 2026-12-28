@@ -4,6 +4,8 @@ import path from "node:path";
 import {
   estimateTokens,
   exportToHandoffMarkdown,
+  fitsTextBudget,
+  hardTrimTextToBudget,
   partitionEventsByTurn,
   projectSession,
   resolveProfile,
@@ -439,16 +441,13 @@ export function buildSessionHandoff(
   const annotated = applyAnnotationToSession(rawSession, annotation ?? undefined);
 
   const vaultCfg = loadVaultConfig(vaultDir);
-  const projected = opts.profile
-    ? projectSession(
-        annotated,
-        resolveProfile(opts.profile, vaultCfg.profiles),
-      )
-    : annotated;
+  const targetProfile = opts.profile
+    ? resolveProfile(opts.profile, vaultCfg.profiles)
+    : undefined;
 
-  // Capture original 1-indexed turn number per user event BEFORE slicing/trimming
+  // Capture original 1-indexed turn number per user event BEFORE slicing/projecting/trimming
   const turnNumberByEid = new Map<string, number>();
-  for (const bucket of partitionEventsByTurn(projected.events)) {
+  for (const bucket of partitionEventsByTurn(annotated.events)) {
     if (bucket.turnIndex <= 0) continue;
     for (const ev of bucket.events) {
       if (ev.type === "user" && ev.branch !== "alt") {
@@ -457,32 +456,38 @@ export function buildSessionHandoff(
     }
   }
 
-  const sliced = sliceCanonicalSession(projected, {
+  // Slice BEFORE projecting so `files_touched` for selected turns is extracted from
+  // original tool_call events even when `--profile dialogue` strips tool events from the body.
+  const slicedRaw = sliceCanonicalSession(annotated, {
     turns: opts.turns,
     eids: opts.eids,
   });
 
+  const projectedSession = targetProfile
+    ? projectSession(slicedRaw.session, targetProfile)
+    : slicedRaw.session;
+
   if (
     (opts.turns !== undefined || opts.eids !== undefined) &&
-    sliced.selected_events === 0
+    projectedSession.events.length === 0
   ) {
     throw new Error(
-      `Selection matched 0 events in session ${projected.meta.id} (total turns: ${sliced.total_turns}).`,
+      `Selection matched 0 events in session ${projectedSession.meta.id} (total turns: ${slicedRaw.total_turns}).`,
     );
   }
 
   const gitDrift = opts.checkGit
-    ? checkGitDriftForSession(vaultDir, sliced.session, {
+    ? checkGitDriftForSession(vaultDir, projectedSession, {
         repoDir: opts.repoDir,
       })
     : undefined;
 
   const format: "md" | "jsonl" = opts.format === "jsonl" ? "jsonl" : "md";
   const effectiveTags = mergeEffectiveTags(
-    sliced.session.meta.tags,
+    projectedSession.meta.tags,
     annotation?.tags,
   );
-  const effectiveTitle = annotation?.title ?? sliced.session.meta.title;
+  const effectiveTitle = annotation?.title ?? projectedSession.meta.title;
 
   interface DriftRenderTier {
     maxDriftFiles: number;
@@ -502,8 +507,8 @@ export function buildSessionHandoff(
       title: effectiveTitle,
       note: annotation?.note,
       tags: effectiveTags.length > 0 ? effectiveTags : undefined,
-      totalTurns: sliced.total_turns,
-      selectedTurns: sliced.selected_turns,
+      totalTurns: slicedRaw.total_turns,
+      selectedTurns: slicedRaw.selected_turns,
       turnNumberByEid,
       gitDrift,
       maxDriftFiles: tier?.maxDriftFiles ?? 30,
@@ -512,37 +517,50 @@ export function buildSessionHandoff(
     });
   };
 
-  const budgetChars =
-    opts.maxChars !== undefined
-      ? opts.maxChars
-      : opts.maxTokens !== undefined
-        ? opts.maxTokens * 4
-        : undefined;
+  const maxChars =
+    opts.maxChars !== undefined && opts.maxChars > 0 ? opts.maxChars : undefined;
+  const maxTokens =
+    opts.maxTokens !== undefined && opts.maxTokens > 0
+      ? opts.maxTokens
+      : undefined;
+  const finalBudget = { maxChars, maxTokens };
+  const hasBudget = maxChars !== undefined || maxTokens !== undefined;
 
-  // Measure original full document length before any compaction
-  const fullOriginalChars = renderDoc(sliced.session).length;
-  // Account for the `> Budget trimming applied: ...` header line when measuring trimmed candidates
-  const TRIM_HEADER_RESERVE = format === "md" ? 96 : 0;
+  // Measure original full document before any compaction
+  const fullOriginalDoc = renderDoc(projectedSession);
+  const fullOriginalChars = fullOriginalDoc.length;
+  const needsTrim = hasBudget && !fitsTextBudget(fullOriginalDoc, finalBudget);
+
+  // Account for the `> Budget trimming applied: ...` header line when measuring trimmed Markdown candidates
+  const reserveChars = format === "md" && needsTrim ? 96 : 0;
+  const reserveTokens = format === "md" && needsTrim ? 24 : 0;
+  const innerBudget = {
+    maxChars:
+      maxChars !== undefined ? Math.max(1, maxChars - reserveChars) : undefined,
+    maxTokens:
+      maxTokens !== undefined
+        ? Math.max(1, maxTokens - reserveTokens)
+        : undefined,
+  };
 
   let chosenTier: DriftRenderTier = {
     maxDriftFiles: 30,
     staleDriftOnly: false,
   };
-  let trimmed = trimSessionToBudget(sliced.session, {
-    maxChars:
-      budgetChars !== undefined
-        ? Math.max(1, budgetChars - (fullOriginalChars > budgetChars ? TRIM_HEADER_RESERVE : 0))
-        : undefined,
+  let trimmed = trimSessionToBudget(projectedSession, {
+    maxChars: needsTrim ? innerBudget.maxChars : maxChars,
+    maxTokens: needsTrim ? innerBudget.maxTokens : maxTokens,
     measure: (s) => renderDoc(s, undefined, chosenTier),
   });
 
   // If Markdown still exceeds a tight budget (e.g. many drifted files in header), compact the file list
   if (
     format === "md" &&
-    budgetChars !== undefined &&
-    budgetChars > 0 &&
-    fullOriginalChars > budgetChars &&
-    renderDoc(trimmed.session, trimmed.notes, chosenTier).length > budgetChars
+    needsTrim &&
+    !fitsTextBudget(
+      renderDoc(trimmed.session, trimmed.notes, chosenTier),
+      finalBudget,
+    )
   ) {
     const compactTiers: DriftRenderTier[] = [
       { maxDriftFiles: 8, staleDriftOnly: true, note: "compacted file list" },
@@ -551,15 +569,21 @@ export function buildSessionHandoff(
     ];
     for (const tier of compactTiers) {
       chosenTier = tier;
-      const candidateTrim = trimSessionToBudget(sliced.session, {
-        maxChars: Math.max(1, budgetChars - TRIM_HEADER_RESERVE),
+      const candidateTrim = trimSessionToBudget(projectedSession, {
+        maxChars: innerBudget.maxChars,
+        maxTokens: innerBudget.maxTokens,
         measure: (s) => renderDoc(s, undefined, tier),
       });
       trimmed = candidateTrim;
       const candNotes = tier.note
         ? Array.from(new Set([...candidateTrim.notes, tier.note]))
         : candidateTrim.notes;
-      if (renderDoc(candidateTrim.session, candNotes, tier).length <= budgetChars) {
+      if (
+        fitsTextBudget(
+          renderDoc(candidateTrim.session, candNotes, tier),
+          finalBudget,
+        )
+      ) {
         break;
       }
     }
@@ -577,19 +601,47 @@ export function buildSessionHandoff(
   );
   let wasTrimmed = trimmed.trimmed || chosenTier.note !== undefined;
 
-  // Absolute safety cap for ultra-tiny Markdown budgets (never truncates JSONL syntax)
-  if (
-    format === "md" &&
-    budgetChars !== undefined &&
-    budgetChars > 0 &&
-    content.length > budgetChars
-  ) {
-    const suffix = "\n… [trimmed to budget]\n";
-    if (budgetChars > suffix.length + 16) {
-      content = `${content.slice(0, budgetChars - suffix.length).trimEnd()}${suffix}`;
-    } else {
-      content = content.slice(0, budgetChars);
+  // If Markdown barely overshot because the `> Budget trimming applied:` note banner exceeded
+  // the initial estimate, re-trim once against the exact rendered banner before hard-chopping.
+  if (format === "md" && hasBudget && !fitsTextBudget(content, finalBudget)) {
+    const exactTrim = trimSessionToBudget(trimmed.session, {
+      maxChars,
+      maxTokens,
+      measure: (s) =>
+        renderDoc(s, finalNotes.length > 0 ? finalNotes : undefined, chosenTier),
+    });
+    const exactNotes = Array.from(new Set([...finalNotes, ...exactTrim.notes]));
+    const exactDoc = renderDoc(
+      exactTrim.session,
+      exactNotes.length > 0 ? exactNotes : undefined,
+      chosenTier,
+    );
+    if (fitsTextBudget(exactDoc, finalBudget)) {
+      trimmed = {
+        ...exactTrim,
+        dropped_events: Math.max(
+          0,
+          projectedSession.events.length - exactTrim.session.events.length,
+        ),
+      };
+      finalNotes.length = 0;
+      finalNotes.push(...exactNotes);
+      content = exactDoc;
+      wasTrimmed = true;
     }
+  }
+
+  // Final budget verification (uniformly enforces BOTH maxChars and maxTokens / UTF-8 tokens)
+  if (hasBudget && !fitsTextBudget(content, finalBudget)) {
+    if (format === "jsonl") {
+      const budgetParts: string[] = [];
+      if (maxChars !== undefined) budgetParts.push(`maxChars=${maxChars}`);
+      if (maxTokens !== undefined) budgetParts.push(`maxTokens=${maxTokens}`);
+      throw new Error(
+        `Budget too small for valid JSONL output: minimum valid JSONL requires ${content.length} chars (~${estimateTokens(content)} tokens), exceeding ${budgetParts.join(", ")}. Increase the budget or use --format md.`,
+      );
+    }
+    content = hardTrimTextToBudget(content, finalBudget);
     wasTrimmed = true;
     if (!finalNotes.includes("hard-trimmed to budget")) {
       finalNotes.push("hard-trimmed to budget");
@@ -604,7 +656,7 @@ export function buildSessionHandoff(
   const isExcerpt =
     opts.turns !== undefined ||
     opts.eids !== undefined ||
-    sliced.selected_turns.length < sliced.total_turns;
+    slicedRaw.selected_turns.length < slicedRaw.total_turns;
   const suffixParts = [
     isExcerpt ? "excerpt" : "handoff",
     safeProfile !== "default" ? safeProfile : "",
@@ -618,8 +670,8 @@ export function buildSessionHandoff(
     format,
     profile: trimmed.session.meta.profile,
     session: trimmed.session,
-    total_turns: sliced.total_turns,
-    selected_turns: sliced.selected_turns,
+    total_turns: slicedRaw.total_turns,
+    selected_turns: slicedRaw.selected_turns,
     selected_events: trimmed.session.events.length,
     chars: content.length,
     approx_tokens: estimateTokens(content),

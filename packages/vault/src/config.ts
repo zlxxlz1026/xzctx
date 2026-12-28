@@ -4,8 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import {
   CONTRACT_VERSION,
+  LocalRedactionConfigSchema,
   VaultConfigSchema,
   slugifySegment,
+  type CustomRedactionRules,
+  type LocalRedactionConfig,
   type VaultConfig,
 } from "@xzctx/contract";
 
@@ -22,6 +25,8 @@ export interface WatermarkEntry {
   canonical_id: string;
   rel_path: string;
   skipped_empty?: boolean;
+  /** Event IDs produced by this device's last local collection (used to preserve foreign-device events while allowing local re-redaction). */
+  local_eids?: string[];
 }
 
 export type WatermarkStore = Record<string, WatermarkEntry>;
@@ -56,6 +61,10 @@ export function getDeviceConfigPath(vaultDir: string): string {
 
 export function getVaultConfigPath(vaultDir: string): string {
   return path.join(vaultDir, "vault.json");
+}
+
+export function getLocalRedactionPath(vaultDir: string): string {
+  return path.join(getLocalDir(vaultDir), "redaction.json");
 }
 
 export function getTombstonesPath(vaultDir: string): string {
@@ -117,7 +126,7 @@ export function initVault(opts: InitVaultOptions = {}): InitVaultResult {
     }
   }
 
-  // Ensure vault.json exists
+  // Ensure vault.json exists (without plaintext redact_literals, which belong in .local/redaction.json)
   const vaultConfigPath = getVaultConfigPath(vaultDir);
   if (!fs.existsSync(vaultConfigPath)) {
     const cfg: VaultConfig = {
@@ -125,9 +134,18 @@ export function initVault(opts: InitVaultOptions = {}): InitVaultResult {
       default_profile: "default",
       profiles: {},
       redact_patterns: [],
-      redact_literals: [],
     };
     writeFileAtomic(vaultConfigPath, `${JSON.stringify(cfg, null, 2)}\n`);
+  }
+
+  // Ensure local-only .local/redaction.json exists (never tracked by Git)
+  const localRedactionPath = getLocalRedactionPath(vaultDir);
+  if (!fs.existsSync(localRedactionPath)) {
+    const localCfg: LocalRedactionConfig = {
+      redact_patterns: [],
+      redact_literals: [],
+    };
+    writeFileAtomic(localRedactionPath, `${JSON.stringify(localCfg, null, 2)}\n`);
   }
 
   // Ensure .local/device.json exists (or update device_id when explicitly passed)
@@ -192,11 +210,56 @@ export function loadVaultConfig(vaultDir: string): VaultConfig {
       default_profile: "default",
       profiles: {},
       redact_patterns: [],
-      redact_literals: [],
     };
   }
   const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
   return VaultConfigSchema.parse(parsed);
+}
+
+export function loadLocalRedactionConfig(vaultDir: string): LocalRedactionConfig {
+  const p = getLocalRedactionPath(vaultDir);
+  if (!fs.existsSync(p)) {
+    return {
+      redact_patterns: [],
+      redact_literals: [],
+    };
+  }
+  const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+  return LocalRedactionConfigSchema.parse(parsed);
+}
+
+export function saveLocalRedactionConfig(
+  vaultDir: string,
+  cfg: LocalRedactionConfig,
+): void {
+  const validated = LocalRedactionConfigSchema.parse(cfg);
+  writeFileAtomic(
+    getLocalRedactionPath(vaultDir),
+    `${JSON.stringify(validated, null, 2)}\n`,
+  );
+}
+
+/**
+ * Merge local-only `.local/redaction.json` rules with tracked `vault.json` rules
+ * (including any deprecated legacy `vault.json` `redact_literals` so collection and
+ * audit continue scrubbing them until migrated to `.local/redaction.json`).
+ */
+export function loadEffectiveRedactionRules(
+  vaultDir: string,
+): CustomRedactionRules {
+  const vaultCfg = loadVaultConfig(vaultDir);
+  const localCfg = loadLocalRedactionConfig(vaultDir);
+  return {
+    patterns: Array.from(
+      new Set([...vaultCfg.redact_patterns, ...localCfg.redact_patterns]),
+    ),
+    literals: Array.from(
+      new Set([
+        ...localCfg.redact_literals,
+        ...(vaultCfg.redact_literals ?? []),
+      ]),
+    ),
+  };
 }
 
 export function loadDeviceConfig(vaultDir: string): DeviceConfig {

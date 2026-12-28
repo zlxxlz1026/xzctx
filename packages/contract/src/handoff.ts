@@ -293,6 +293,94 @@ export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(Buffer.byteLength(text, "utf8") / 4));
 }
 
+export function fitsTextBudget(
+  text: string,
+  budget: { maxChars?: number; maxTokens?: number },
+): boolean {
+  if (
+    budget.maxChars !== undefined &&
+    budget.maxChars > 0 &&
+    text.length > budget.maxChars
+  ) {
+    return false;
+  }
+  if (
+    budget.maxTokens !== undefined &&
+    budget.maxTokens > 0 &&
+    estimateTokens(text) > budget.maxTokens
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function sliceCodePointsWithinLimits(
+  text: string,
+  maxChars?: number,
+  maxUtf8Bytes?: number,
+): string {
+  if (
+    (maxChars === undefined || text.length <= maxChars) &&
+    (maxUtf8Bytes === undefined || Buffer.byteLength(text, "utf8") <= maxUtf8Bytes)
+  ) {
+    return text;
+  }
+  const charCap = maxChars !== undefined ? Math.max(0, maxChars) : Infinity;
+  const byteCap = maxUtf8Bytes !== undefined ? Math.max(0, maxUtf8Bytes) : Infinity;
+  if (charCap === 0 || byteCap === 0) return "";
+
+  let chars = 0;
+  let bytes = 0;
+  let endIdx = 0;
+  for (const cp of text) {
+    const cpChars = cp.length;
+    const cpBytes = Buffer.byteLength(cp, "utf8");
+    if (chars + cpChars > charCap || bytes + cpBytes > byteCap) break;
+    chars += cpChars;
+    bytes += cpBytes;
+    endIdx += cpChars;
+  }
+  return text.slice(0, endIdx);
+}
+
+/**
+ * Hard-trim arbitrary text so BOTH `result.length <= maxChars` (when set) AND
+ * `estimateTokens(result) <= maxTokens` (when set) strictly hold without splitting
+ * UTF-16 surrogate pairs or UTF-8 multi-byte sequences.
+ */
+export function hardTrimTextToBudget(
+  text: string,
+  budget: { maxChars?: number; maxTokens?: number },
+  suffix = "\n… [trimmed to budget]\n",
+): string {
+  if (fitsTextBudget(text, budget)) return text;
+
+  const maxChars =
+    budget.maxChars !== undefined && budget.maxChars > 0
+      ? budget.maxChars
+      : undefined;
+  const maxUtf8Bytes =
+    budget.maxTokens !== undefined && budget.maxTokens > 0
+      ? budget.maxTokens * 4
+      : undefined;
+
+  const suffixChars = suffix.length;
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const canFitSuffix =
+    (maxChars === undefined || maxChars > suffixChars + 16) &&
+    (maxUtf8Bytes === undefined || maxUtf8Bytes > suffixBytes + 16);
+
+  if (canFitSuffix) {
+    const body = sliceCodePointsWithinLimits(
+      text,
+      maxChars !== undefined ? maxChars - suffixChars : undefined,
+      maxUtf8Bytes !== undefined ? maxUtf8Bytes - suffixBytes : undefined,
+    ).trimEnd();
+    return `${body}${suffix}`;
+  }
+  return sliceCodePointsWithinLimits(text, maxChars, maxUtf8Bytes);
+}
+
 export interface TrimBudgetOptions {
   maxChars?: number;
   maxTokens?: number;
@@ -338,29 +426,38 @@ function renumberEvents(
 }
 
 /**
- * Progressively trim a CanonicalSession to fit within `maxChars` / `maxTokens`
+ * Progressively trim a CanonicalSession to fit within `maxChars` and/or `maxTokens`
  * while preserving the highest-signal handoff context:
  * 1. Drop `thinking` blocks first.
  * 2. Omit successful (`ok: true`) `tool_result` bodies (keep error outputs).
  * 3. Strip `tool_call.args` (keep tool name + target).
  * 4. Truncate long middle messages (head+tail), keeping first & latest turns intact longer.
  * 5. Fold middle turns into a concise checkpoint marker if still over budget.
+ * 6. Drop non-dialogue tool_call/tool_result events if still over budget.
+ * 7. Proportionally shrink remaining dialogue text (char- and UTF-8-byte-aware).
+ * 8. Drop synthetic trim markers / oldest events for ultra-tight budgets.
  */
 export function trimSessionToBudget(
   session: CanonicalSession,
   opts: TrimBudgetOptions,
 ): TrimBudgetResult {
-  const budgetChars =
-    opts.maxChars !== undefined
-      ? opts.maxChars
-      : opts.maxTokens !== undefined
-        ? opts.maxTokens * 4
-        : undefined;
+  const maxChars =
+    opts.maxChars !== undefined && opts.maxChars > 0 ? opts.maxChars : undefined;
+  const maxTokens =
+    opts.maxTokens !== undefined && opts.maxTokens > 0
+      ? opts.maxTokens
+      : undefined;
+  const maxUtf8Bytes = maxTokens !== undefined ? maxTokens * 4 : undefined;
 
   const measure = opts.measure ?? ((s: CanonicalSession) => exportToMarkdown(s));
-  const originalChars = measure(session).length;
+  const originalRendered = measure(session);
+  const originalChars = originalRendered.length;
 
-  if (!budgetChars || budgetChars <= 0 || originalChars <= budgetChars) {
+  const budget = { maxChars, maxTokens };
+  if (
+    (maxChars === undefined && maxTokens === undefined) ||
+    fitsTextBudget(originalRendered, budget)
+  ) {
     return {
       session,
       trimmed: false,
@@ -375,7 +472,7 @@ export function trimSessionToBudget(
   const notes: string[] = [];
   const origEventCount = session.events.length;
 
-  const fits = () => measure(current).length <= budgetChars;
+  const fits = () => fitsTextBudget(measure(current), budget);
 
   // Stage 1: drop thinking events
   if (!fits() && current.events.some((e) => e.type === "thinking")) {
@@ -444,7 +541,7 @@ export function trimSessionToBudget(
       for (const ev of b.events) eidToTurn.set(ev.eid, b.turnIndex);
     }
 
-    for (const cap of [1200, 600, 320]) {
+    for (const cap of [4096, 2400, 1200, 600, 320]) {
       if (fits()) break;
       let truncatedAny = false;
       const next = current.events.map((ev) => {
@@ -536,12 +633,15 @@ export function trimSessionToBudget(
     }
   }
 
-  // Stage 7: hard shrink remaining dialogue event text proportionally if budget is very tight
-  if (!fits() && current.events.length > 0) {
-    for (let pass = 0; pass < 2 && !fits(); pass++) {
+  const shrinkDialogueEvents = (): void => {
+    const minByteFloors = [64, 24, 8, 0];
+    for (let pass = 0; pass < minByteFloors.length && !fits(); pass++) {
       const renderedNow = measure(current);
-      const excess = renderedNow.length - budgetChars;
-      let totalTextLen = 0;
+      const renderedChars = renderedNow.length;
+      const renderedBytes = Buffer.byteLength(renderedNow, "utf8");
+
+      let totalTextChars = 0;
+      let totalTextBytes = 0;
       for (const ev of current.events) {
         if (
           (ev.type === "user" ||
@@ -549,35 +649,71 @@ export function trimSessionToBudget(
             ev.type === "checkpoint") &&
           ev.text
         ) {
-          totalTextLen += ev.text.length;
+          totalTextChars += ev.text.length;
+          totalTextBytes += Buffer.byteLength(ev.text, "utf8");
         }
       }
-      if (totalTextLen <= 0) break;
-      const minPerEvent = pass === 0 ? 48 : 16;
-      const targetTextTotal = Math.max(
-        minPerEvent,
-        totalTextLen - excess - 32,
-      );
-      const ratio = targetTextTotal / totalTextLen;
+      if (totalTextChars <= 0 || totalTextBytes <= 0) break;
+
+      const minBytes = minByteFloors[pass]!;
+      let ratio = 1;
+      if (maxChars !== undefined && renderedChars > maxChars) {
+        const excessChars = renderedChars - maxChars;
+        const targetChars = Math.max(minBytes, totalTextChars - excessChars - 24);
+        ratio = Math.min(ratio, targetChars / totalTextChars);
+      }
+      if (maxUtf8Bytes !== undefined && renderedBytes > maxUtf8Bytes) {
+        const excessBytes = renderedBytes - maxUtf8Bytes;
+        const targetBytes = Math.max(minBytes, totalTextBytes - excessBytes - 24);
+        ratio = Math.min(ratio, targetBytes / totalTextBytes);
+      }
+      ratio = Math.max(0, Math.min(0.95, ratio));
+
+      const suffix = minBytes > 0 ? "… [trimmed]" : "…";
+      const suffixChars = suffix.length;
+      const suffixBytes = Buffer.byteLength(suffix, "utf8");
+
       let shrunkAny = false;
       const shrunk = current.events.map((ev) => {
         if (
           (ev.type === "user" ||
             ev.type === "assistant" ||
             ev.type === "checkpoint") &&
-          ev.text &&
-          ev.text.length > minPerEvent + 12
+          ev.text
         ) {
-          const nextMax = Math.max(
-            minPerEvent,
-            Math.floor(ev.text.length * ratio),
+          const evChars = ev.text.length;
+          const evBytes = Buffer.byteLength(ev.text, "utf8");
+          if (evBytes <= minBytes && evChars <= minBytes) return ev;
+
+          const targetEvChars = Math.max(
+            minBytes,
+            Math.floor(evChars * ratio),
           );
-          if (ev.text.length > nextMax + 12) {
+          const targetEvBytes = Math.max(
+            minBytes,
+            Math.floor(evBytes * ratio),
+          );
+          const bodyChars = Math.max(0, targetEvChars - suffixChars);
+          const bodyBytes = Math.max(0, targetEvBytes - suffixBytes);
+          const sliced = sliceCodePointsWithinLimits(
+            ev.text,
+            bodyChars,
+            bodyBytes,
+          ).trimEnd();
+          const candidateText =
+            bodyChars > 0 && bodyBytes > 0
+              ? `${sliced}${suffix}`
+              : sliceCodePointsWithinLimits(
+                  ev.text,
+                  Math.max(1, targetEvChars),
+                  Math.max(1, targetEvBytes),
+                );
+          if (
+            candidateText.length < evChars ||
+            Buffer.byteLength(candidateText, "utf8") < evBytes
+          ) {
             shrunkAny = true;
-            return {
-              ...ev,
-              text: `${ev.text.slice(0, nextMax).trimEnd()}… [trimmed]`,
-            };
+            return { ...ev, text: candidateText };
           }
         }
         return ev;
@@ -587,6 +723,32 @@ export function trimSessionToBudget(
       if (!notes.includes("hard-trimmed to budget")) {
         notes.push("hard-trimmed to budget");
       }
+    }
+  };
+
+  // Stage 7: hard shrink remaining dialogue event text proportionally (char + UTF-8 byte aware)
+  if (!fits() && current.events.length > 0) {
+    shrinkDialogueEvents();
+  }
+
+  // Stage 8: for ultra-tight budgets, drop synthetic trim marker and oldest events
+  if (!fits() && current.events.length > 1) {
+    if (current.events.some((e) => e.eid === "e_handoff_trim")) {
+      const withoutMarker = current.events.filter(
+        (e) => e.eid !== "e_handoff_trim",
+      );
+      if (withoutMarker.length > 0) {
+        current = renumberEvents(current.meta, withoutMarker);
+      }
+    }
+    while (!fits() && current.events.length > 1) {
+      current = renumberEvents(current.meta, current.events.slice(1));
+      if (!notes.includes("dropped older events")) {
+        notes.push("dropped older events");
+      }
+    }
+    if (!fits() && current.events.length > 0) {
+      shrinkDialogueEvents();
     }
   }
 

@@ -195,6 +195,8 @@ function deleteSessionUnlocked(
     relPathsToRemove.add(e.rel_path);
     const parentId =
       e.id === target.id ? e.lineage?.parent_id : (e.lineage?.parent_id ?? target.id);
+    const relation =
+      e.id === target.id ? e.lineage?.relation : (e.lineage?.relation ?? "spawn");
     newTombstonesMap.set(e.id, {
       id: e.id,
       agent: e.agent,
@@ -203,6 +205,7 @@ function deleteSessionUnlocked(
       device: deviceCfg.device_id,
       ...(e.title ? { title: e.title } : {}),
       ...(parentId ? { parent_id: parentId } : {}),
+      ...(relation ? { relation } : {}),
     });
 
     if (e.rel_path.endsWith(".jsonl")) {
@@ -229,6 +232,7 @@ function deleteSessionUnlocked(
                 device: deviceCfg.device_id,
                 ...(meta.title ? { title: meta.title } : {}),
                 parent_id: meta.lineage?.parent_id ?? e.id,
+                relation: meta.lineage?.relation ?? "spawn",
               });
             }
           } catch {
@@ -373,13 +377,25 @@ function restoreSessionUnlocked(
   }
 
   const root = matches[0]!;
-  // Also restore any tombstoned child subagents whose parent_id links to this session
+  // Mirror delete cascade semantics: only restore spawned subagents of restored sessions,
+  // never independently deleted `fork` / `continue` branches or their subagents.
+  const tombById = new Map<string, TombstoneRecord>(
+    tombstones.map((t) => [t.id, t]),
+  );
   const restoredIds = new Set<string>([root.id]);
   let expanded = true;
   while (expanded) {
     expanded = false;
     for (const t of tombstones) {
-      if (t.parent_id && restoredIds.has(t.parent_id) && !restoredIds.has(t.id)) {
+      if (!t.parent_id || !restoredIds.has(t.parent_id) || restoredIds.has(t.id)) {
+        continue;
+      }
+      const parentTomb = tombById.get(t.parent_id);
+      const isSpawnChild =
+        t.relation !== undefined
+          ? t.relation === "spawn"
+          : Boolean(parentTomb && t.deleted_at === parentTomb.deleted_at);
+      if (isSpawnChild) {
         restoredIds.add(t.id);
         expanded = true;
       }

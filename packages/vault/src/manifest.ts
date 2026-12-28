@@ -97,6 +97,51 @@ export interface RebuildManifestOptions {
  * Files whose `(file_bytes, file_mtime_ms)` match the cached manifest entry are reused
  * without re-opening or re-parsing JSON, keeping no-op updates fast at 10k+ sessions.
  */
+/**
+ * Read-only scan of `sessions/**\/*.jsonl` Line 1 metadata without writing `.local/manifest.jsonl`.
+ * Used by dry-run collection when `.local/manifest.jsonl` has not been built yet (e.g. fresh Git clone).
+ */
+export function scanManifestEntries(vaultDir: string): ManifestEntry[] {
+  const sessionsDir = getSessionsDir(vaultDir);
+  const files: string[] = [];
+  walkJsonlSync(sessionsDir, files);
+
+  const entries: ManifestEntry[] = [];
+  for (const filePath of files) {
+    try {
+      const stat = fs.statSync(filePath);
+      const relPath = path.relative(vaultDir, filePath).split(path.sep).join("/");
+      const firstLine = readFirstLineSync(filePath);
+      if (!firstLine) continue;
+      const meta = parseMetaLine(firstLine);
+      entries.push({
+        id: meta.id,
+        native_id: meta.native_id,
+        agent: meta.agent,
+        device: meta.device,
+        project_id: meta.project_id,
+        ...(meta.model ? { model: meta.model } : {}),
+        ...(meta.git_branch ? { git_branch: meta.git_branch } : {}),
+        ...(meta.title ? { title: meta.title } : {}),
+        ...(meta.summary ? { summary: meta.summary } : {}),
+        ...(meta.tags ? { tags: meta.tags } : {}),
+        ...(meta.files_touched ? { files_touched: meta.files_touched } : {}),
+        ...(meta.lineage ? { lineage: meta.lineage } : {}),
+        stats: meta.stats,
+        created_at: meta.created_at,
+        updated_at: meta.updated_at,
+        rel_path: relPath,
+        file_bytes: stat.size,
+        file_mtime_ms: stat.mtimeMs,
+      });
+    } catch {
+      // Skip malformed files gracefully
+    }
+  }
+  entries.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  return entries;
+}
+
 export function rebuildManifest(
   vaultDir: string,
   opts: RebuildManifestOptions = {},
